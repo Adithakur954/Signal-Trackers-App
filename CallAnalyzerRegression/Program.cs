@@ -4,6 +4,12 @@ using CsvHelper;
 using CsvHelper.Configuration;
 using SignalTracker.Controllers;
 
+if (args.FirstOrDefault() == "--wifi-excel")
+{
+    await WifiExcelReportRegression.RunAsync(args.Skip(1).ToArray());
+    return;
+}
+
 if (args.FirstOrDefault() == "--wifi-plot")
 {
     WifiPlotRegression.Run(args.ElementAtOrDefault(1));

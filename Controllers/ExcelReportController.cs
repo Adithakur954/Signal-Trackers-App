@@ -22,7 +22,7 @@ namespace SignalTracker.Controllers
     [Route("api/[controller]")]
     [ApiController]
     [Authorize]
-    public class ExcelReportController : ControllerBase
+    public partial class ExcelReportController : ControllerBase
     {
         private const string ImageBaseUrl = "https://apistracer.vinfocom.co.in/uploaded_images";
         private static readonly HashSet<string> UniqueValueHeaders = new(StringComparer.OrdinalIgnoreCase)
@@ -1048,7 +1048,7 @@ namespace SignalTracker.Controllers
                         images[$"MAP_{header}"] = bytes;
 
                     // Also extract known KPI suffix if header is compound (e.g. B3_RSRP, 1200_RSRP, map_B3_RSRP)
-                    foreach (var kpi in ImageHeaders)
+                    foreach (var kpi in ImageHeaders.Union(WifiImageHeaders))
                     {
                         var kpiUpper = kpi.ToUpperInvariant();
                         if (header.EndsWith($"_{kpiUpper}", StringComparison.OrdinalIgnoreCase) ||
@@ -1355,6 +1355,11 @@ namespace SignalTracker.Controllers
         {
             var rows = new List<WalkTestLogRow>();
             var nextId = 1;
+
+            var wifiPlot = FindWifiPlot(archive);
+            if (wifiPlot != null) return ExtractWifiRows(archive, wifiPlot, sessionId);
+            if (IsWifiCapture(archive))
+                throw new InvalidDataException("This Wi-Fi capture has no WiFi_plot.csv or Wi-Fi image_plot.csv. Export the original Wi-Fi plot log.");
 
             var imagePlotRows = ExtractRowsFromImagePlot(archive, sessionId, ref nextId, earfcnWise);
             if (imagePlotRows.Count > 0)
@@ -1793,7 +1798,11 @@ namespace SignalTracker.Controllers
                 r.Bler = NormalizeZipText(r.Bler);
 
                 // Re-resolve BandSheetName after Band/Network have been normalised
-                if (!earfcnWise)
+                if (r.IsWifi)
+                {
+                    r.BandSheetName = WifiBandName(r.Band);
+                }
+                else if (!earfcnWise)
                 {
                     // In without-earfcn mode, ALWAYS strip any earfcn compound or discrete earfcn numbers and resolve purely to Band (e.g. B3)
                     r.BandSheetName = ToBandSheetName(r.Band, r.Network, r.Earfcn, r.Primary, false);
@@ -2178,6 +2187,11 @@ namespace SignalTracker.Controllers
 
                 if (rangesByMetric.Count == 0) return thresholds;
 
+                ApplyZipMetricRanges(rangesByMetric, "WIFI_RSSI", ranges => thresholds.WifiRssi = ranges);
+                ApplyZipMetricRanges(rangesByMetric, "WIFI_LINK", ranges => thresholds.WifiLinkSpeed = ranges);
+                ApplyZipMetricRanges(rangesByMetric, "LINK_SPEED", ranges => thresholds.WifiLinkSpeed = ranges);
+                ApplyZipMetricRanges(rangesByMetric, "WIFI_CHANNEL", ranges => thresholds.WifiChannel = ranges);
+                ApplyZipMetricRanges(rangesByMetric, "WIFI_BAND", ranges => thresholds.WifiBand = ranges);
                 ApplyZipMetricRanges(rangesByMetric, "RSRP", ranges => thresholds.Rsrp = ranges);
                 ApplyZipMetricRanges(rangesByMetric, "RSRQ", ranges => thresholds.Rsrq = ranges);
                 ApplyZipMetricRanges(rangesByMetric, "SINR", ranges => thresholds.Sinr = ranges);
@@ -2429,7 +2443,7 @@ namespace SignalTracker.Controllers
         {
             // Only fetch map plot images over HTTP (legends are created dynamically by the backend)
             var urls = sessionIds
-                .SelectMany(sessionId => ImageHeaders.Select(header => BuildImageUrl(sessionId, header)))
+                .SelectMany(sessionId => ImageHeaders.Union(WifiImageHeaders).Select(header => BuildImageUrl(sessionId, header)))
                 .Distinct()
                 .ToList();
 
@@ -2513,6 +2527,9 @@ namespace SignalTracker.Controllers
                     Lon = x.lon,
                     IndoorOutdoor = x.indoor_outdoor,
                     Network = x.network,
+                    WifiRssi = x.rssi,
+                    WifiChannel = x.channel,
+                    WifiPrimaryCellInfo = x.primary_cell_info_1,
                     Provider = x.m_alpha_short ?? x.m_alpha_long,
                     Band = x.band,
                     BandSheetName = string.IsNullOrWhiteSpace(x.band) ? "Band" : x.band,
@@ -2552,10 +2569,12 @@ namespace SignalTracker.Controllers
                     }
                 }
 
-                row.BandSheetName = ToBandSheetName(row.Band, row.Network, row.Earfcn, row.Primary, earfcnWise);
+                PopulateWifiReportFields(row);
+                if (!row.IsWifi)
+                    row.BandSheetName = ToBandSheetName(row.Band, row.Network, row.Earfcn, row.Primary, earfcnWise);
             }
 
-            return resultRows;
+            return SelectReportCaptureRows(resultRows);
         }
 
         private static string? ExtractPuschTxFromPrimaryCellInfo(string? primaryCellInfo)
@@ -2837,7 +2856,7 @@ namespace SignalTracker.Controllers
                             var sidList = sid > 0 ? new[] { sid } : null;
                             var candBands = groupRows.Select(x => x.Band).Where(b => !string.IsNullOrWhiteSpace(b)).Distinct().ToList();
 
-                            hasPng = ImageHeaders.Any(h =>
+                            hasPng = GetPlotHeaders(groupRows).Any(h =>
                                 TryResolveMapImage(imageBytesByUrl, sid, h,
                                                    bandName: null,
                                                    earfcns: groupRows.Select(x => x.Earfcn),
@@ -2971,7 +2990,11 @@ namespace SignalTracker.Controllers
                     onProgress?.Invoke(65, "Generating Combined sheet...");
                     var validRows = rows.Where(x => x.Timestamp.HasValue).ToList();
                     if (validRows.Count == 0) validRows = rows;
-                    workbook.Sheets.Add(BuildBandSheet("Combined", validRows, rows, imageBytesByUrl, thresholds, filterByImageName, showSampleCount, earfcnWise));
+                    if (validRows.Any(r => r.IsWifi) && validRows.Any(r => !r.IsWifi))
+                        workbook.Sheets.Add(BuildCombinedBandSheet(CreateBandBlocks(validRows, false, imageBytesByUrl),
+                            validRows, imageBytesByUrl, thresholds, filterByImageName, showSampleCount, "Combined", false));
+                    else
+                        workbook.Sheets.Add(BuildBandSheet("Combined", validRows, rows, imageBytesByUrl, thresholds, filterByImageName, showSampleCount, earfcnWise));
                 }
                 else
                 {
@@ -3359,11 +3382,12 @@ namespace SignalTracker.Controllers
                 int fIdx = fileIndexes.Count == 1 ? fileIndexes[0] : -1;
                 string? sName = sourceFileNames.Count == 1 ? sourceFileNames[0] : null;
 
-                var plotSlots = new (string Header, byte[] FinalBytes, (int WidthEmu, int HeightEmu) Size)?[ImageHeaders.Length];
+                var blockHeaders = GetPlotHeaders(bandRows);
+                var plotSlots = new (string Header, byte[] FinalBytes, (int WidthEmu, int HeightEmu) Size)?[blockHeaders.Length];
 
-                Parallel.For(0, ImageHeaders.Length, hIdx =>
+                Parallel.For(0, blockHeaders.Length, hIdx =>
                 {
-                    var header = ImageHeaders[hIdx];
+                    var header = blockHeaders[hIdx];
                     var earfcns = bandRows.Select(x => x.Earfcn);
                     var mapRawBytes = TryResolveMapImage(
                         imageBytesByUrl,
@@ -3388,11 +3412,11 @@ namespace SignalTracker.Controllers
                 });
 
                 var plotsByHeader = new Dictionary<string, (string Header, byte[] FinalBytes, (int WidthEmu, int HeightEmu) Size)>(StringComparer.OrdinalIgnoreCase);
-                for (int hIdx = 0; hIdx < ImageHeaders.Length; hIdx++)
+                for (int hIdx = 0; hIdx < blockHeaders.Length; hIdx++)
                 {
                     if (plotSlots[hIdx].HasValue)
                     {
-                        plotsByHeader[ImageHeaders[hIdx].ToUpperInvariant()] = plotSlots[hIdx]!.Value;
+                        plotsByHeader[blockHeaders[hIdx].ToUpperInvariant()] = plotSlots[hIdx]!.Value;
                     }
                 }
 
@@ -3429,7 +3453,7 @@ namespace SignalTracker.Controllers
             sheet.Rows.Add(XlsxRow.Blank());
 
             // 2. Align KPI plots by header across all columns
-            var headersToRender = ImageHeaders
+            var headersToRender = GetPlotHeaders(allRows)
                 .Where(h => bandDataList.Any(b => b.PlotsByHeader.ContainsKey(h.ToUpperInvariant())))
                 .ToList();
 
@@ -3526,7 +3550,8 @@ namespace SignalTracker.Controllers
                 FreezeTopRow = false
             };
 
-            sheet.Rows.Add(XlsxRow.Title($"Walk Test Excel Report - {projectName}", 22));
+            var wifiOnly = rows.Count > 0 && rows.All(r => r.IsWifi);
+            sheet.Rows.Add(XlsxRow.Title($"{(wifiOnly ? "Wi-Fi Indoor" : "Walk Test")} Excel Report - {projectName}", 22));
             sheet.Rows.Add(XlsxRow.FromText("Generated On", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)));
             sheet.Rows.Add(XlsxRow.FromText("Band Sheets", string.Join(", ", rows.Select(x => x.BandSheetName).Distinct().OrderBy(x => x))));
             sheet.Rows.Add(XlsxRow.Blank());
@@ -3552,7 +3577,7 @@ namespace SignalTracker.Controllers
                 ("IBS Type (Full, Partial, Skeletal)", "XXX"),
                 ("Date of Installation", "XXX"),
                 ("Date of I&C", "XXX"),
-                ("eNode Band for Node B(900/1800/2100/2300/3500)", enodeBands),
+                (wifiOnly ? "Wi-Fi Band (GHz)" : "eNode Band for Node B(900/1800/2100/2300/3500)", enodeBands),
                 ("Max. Output Power", "XXX"),
                 ("Site Type", "XXX"),
                 ("DAS MIMO Configuration", "XXX"),
@@ -3643,10 +3668,10 @@ namespace SignalTracker.Controllers
             var sessionIds = bandRows.Select(x => x.SessionId).Where(s => s > 0).Distinct().ToList();
             var candidateBands = bandRows.Select(x => x.Band).Where(b => !string.IsNullOrWhiteSpace(b)).Distinct().ToList();
 
-            var rowsForLegend = !earfcnWise ? allRows : bandRows;
+            var rowsForLegend = bandRows.Any(r => r.IsWifi) ? bandRows : !earfcnWise ? allRows : bandRows;
             if (rowsForLegend.Count == 0) rowsForLegend = bandRows;
 
-            var validImages = ImageHeaders
+            var validImages = GetPlotHeaders(bandRows)
                 .Select(header => new
                 {
                     Header = header,
@@ -4090,6 +4115,9 @@ namespace SignalTracker.Controllers
             bool filterByImageName = true)
         {
             var headerUpper = (header ?? "").ToUpperInvariant().Trim();
+            if (rows.Count > 0 && rows.All(r => r.IsWifi))
+                return CalculateWifiLegendStatistics(rows, headerUpper,
+                    rows.Select(r => r.WifiThresholds).FirstOrDefault(c => c != null) ?? thresholds, filterByImageName);
             var ranges = thresholds.GetRangesForHeader(headerUpper);
 
             var result = ranges.Select(r => new LegendStatRow { Range = r, Count = 0 }).ToList();
@@ -4497,6 +4525,10 @@ namespace SignalTracker.Controllers
         public sealed class ReportThresholdConfig
         {
             public string Source { get; set; } = "Hardcoded";
+            public List<ThresholdRange> WifiRssi { get; set; } = new();
+            public List<ThresholdRange> WifiLinkSpeed { get; set; } = new();
+            public List<ThresholdRange> WifiChannel { get; set; } = new();
+            public List<ThresholdRange> WifiBand { get; set; } = new();
             public List<ThresholdRange> Rsrp { get; set; } = new();
             public List<ThresholdRange> Rsrq { get; set; } = new();
             public List<ThresholdRange> Sinr { get; set; } = new();
@@ -4516,6 +4548,10 @@ namespace SignalTracker.Controllers
                 var h = (header ?? "").ToUpperInvariant().Trim();
                 return h switch
                 {
+                    "WIFI_RSSI" => WifiRssi,
+                    "LINK_SPEED" or "WIFI_LINK" => WifiLinkSpeed,
+                    "CHANNEL" or "WIFI_CHANNEL" => WifiChannel,
+                    "WIFI_BAND" => WifiBand,
                     "RSRP" => Rsrp,
                     "RSRQ" => Rsrq,
                     "SINR" => Sinr,
@@ -4662,6 +4698,9 @@ namespace SignalTracker.Controllers
                     if (TryGetPropertyIgnoreCase(doc.RootElement, "range", out var rangeRoot) &&
                         rangeRoot.ValueKind == System.Text.Json.JsonValueKind.Object)
                     {
+                        applied |= ApplyRangeMetric(rangeRoot, "WIFI_RSSI", ranges => config.WifiRssi = ranges);
+                        applied |= ApplyRangeMetric(rangeRoot, "WIFI_LINK", ranges => config.WifiLinkSpeed = ranges);
+                        applied |= ApplyRangeMetric(rangeRoot, "LINK_SPEED", ranges => config.WifiLinkSpeed = ranges);
                         applied |= ApplyRangeMetric(rangeRoot, "RSRP", ranges => config.Rsrp = ranges);
                         applied |= ApplyRangeMetric(rangeRoot, "RSRQ", ranges => config.Rsrq = ranges);
                         applied |= ApplyRangeMetric(rangeRoot, "SINR", ranges => config.Sinr = ranges);
@@ -4675,6 +4714,8 @@ namespace SignalTracker.Controllers
                     if (TryGetPropertyIgnoreCase(doc.RootElement, "value", out var valueRoot) &&
                         valueRoot.ValueKind == System.Text.Json.JsonValueKind.Object)
                     {
+                        applied |= ApplyValueMetric(valueRoot, "WIFI_CHANNEL", ranges => config.WifiChannel = ranges);
+                        applied |= ApplyValueMetric(valueRoot, "WIFI_BAND", ranges => config.WifiBand = ranges);
                         applied |= ApplyValueMetric(valueRoot, "BLER", ranges => config.Bler = ranges);
                         applied |= ApplyValueMetric(valueRoot, "LTE_BLER", ranges => config.Bler = ranges);
                         applied |= ApplyValueMetric(valueRoot, "VOLTE", ranges => config.VolteCall = ranges);
@@ -5072,6 +5113,8 @@ namespace SignalTracker.Controllers
                     var rangeDisplay = isEarfcn
                         ? (!string.IsNullOrWhiteSpace(stat.Range.Display) ? stat.Range.Display : (!string.IsNullOrWhiteSpace(stat.Range.Label) ? stat.Range.Label : stat.Range.RangeOnlyDisplay))
                         : stat.Range.RangeOnlyDisplay;
+                    if (header.Equals("BAND", StringComparison.OrdinalIgnoreCase) && allRows.Any(r => r.IsWifi)
+                        && !string.IsNullOrWhiteSpace(stat.Range.Label)) rangeDisplay = stat.Range.Label;
                     if (string.IsNullOrWhiteSpace(rangeDisplay)) rangeDisplay = stat.Range.Display;
 
                     string label = $"{rangeDisplay}  ({stat.Count} | {stat.Percentage:0.00}%)";
@@ -5177,6 +5220,9 @@ namespace SignalTracker.Controllers
             var h = (header ?? "").ToUpperInvariant().Trim();
             return h switch
             {
+                "WIFI_RSSI" => "Wi-Fi RSSI (dBm)",
+                "LINK_SPEED" => "Wi-Fi Link Speed (Mbps)",
+                "CHANNEL" => "Wi-Fi Channel",
                 "RSRP" => "RSRP (dBm)",
                 "RSRQ" => "RSRQ (dB)",
                 "SINR" => "SINR (dB)",
@@ -5428,6 +5474,14 @@ namespace SignalTracker.Controllers
             public float? Y { get; set; }
             public string? IndoorOutdoor { get; set; }
             public string? Network { get; set; }
+            public bool IsWifi { get; set; }
+            public float? WifiRssi { get; set; }
+            public float? WifiLinkSpeed { get; set; }
+            public string? WifiChannel { get; set; }
+            public string? WifiSsid { get; set; }
+            public string? WifiBssid { get; set; }
+            public string? WifiPrimaryCellInfo { get; set; }
+            public ReportThresholdConfig? WifiThresholds { get; set; }
             public string? Provider { get; set; }
             public string? Band { get; set; }
             public string BandSheetName { get; set; } = "Unknown Band";
