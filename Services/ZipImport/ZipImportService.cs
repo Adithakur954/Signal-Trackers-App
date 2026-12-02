@@ -21,6 +21,8 @@ namespace SignalTracker.Services.ZipImport
         // Keep more rows in memory so large ZIP imports perform fewer
         // duplicate-check queries and SaveChanges round-trips.
         private const int BatchSize = 20000;
+        private static readonly HashSet<string> CapturedNetworkHeaders = NetworkLogDashboardFallback.CapturedHeaders
+            .Select(NormalizeHeader).ToHashSet(StringComparer.Ordinal);
         private readonly ApplicationDbContext _db;
         private readonly ILogger<ZipImportService> _logger;
 
@@ -562,12 +564,12 @@ namespace SignalTracker.Services.ZipImport
                 earfcn = GetField(csv, map, "EARFCN", "EARFCN (5G - NARFCN 4G - ERAFCN 3G - UARFCN 2G - BCCH)"),
                 volte_call = GetField(csv, map, "VOLTE CALL", "volte_call"),
                 band = GetField(csv, map, "BAND", "Band"),
-                cqi = ParseFloat(GetField(csv, map, "CQI")),
+                cqi = NetworkLogRadioMetrics.ParseCqi(GetField(csv, map, "CQI")),
                 bler = GetField(csv, map, "BLER", "BLER (2G - bitErrorRate 3G - ber Others - BLER)", "BLER (2G - bitErrorRate 3G - ber  Others - BLER)"),
                 m_alpha_long = GetField(csv, map, "Alpha Long", "m_alpha_long"),
                 m_alpha_short = GetField(csv, map, "Alpha Short", "m_alpha_short"),
                 Speed = ParseFloat(GetField(csv, map, "Speed", "Speed (km/h)", "speed")),
-                ta = GetField(csv, map, "TA", "PUSCH Tx (dBm)", "ta"),
+                ta = GetField(csv, map, "TA", "ta"),
                 m_mcc = mcc,
                 m_mnc = mnc,
                 mcc = mcc,
@@ -668,12 +670,17 @@ namespace SignalTracker.Services.ZipImport
             AddExtraValue(data, "cs", GetField(csv, map, "CS"));
             AddExtraValue(data, "ps", GetField(csv, map, "PS"));
             var captured = new SortedDictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-            foreach (var header in NetworkLogDashboardFallback.CapturedHeaders)
+            var radioSource = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+            foreach (var column in map)
             {
+                if (!CapturedNetworkHeaders.Contains(column.Key)) continue;
+                var header = csv.HeaderRecord![column.Value].Trim();
                 var value = GetField(csv, map, header);
+                radioSource[header] = value;
                 if (!string.IsNullOrWhiteSpace(value)) captured[header] = value;
             }
             if (captured.Count > 0) data["network_log_fields"] = captured;
+            NetworkLogRadioMetrics.WriteTo(data, radioSource);
             return data.Count == 0 ? null : JsonSerializer.Serialize(data);
         }
 

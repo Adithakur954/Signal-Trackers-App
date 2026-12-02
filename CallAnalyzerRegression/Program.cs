@@ -4,6 +4,12 @@ using CsvHelper;
 using CsvHelper.Configuration;
 using SignalTracker.Controllers;
 
+if (args.FirstOrDefault() is "--radio-metrics" or "--radio-metrics-db")
+{
+    await NetworkLogRadioMetricsRegression.RunAsync(args.ElementAtOrDefault(1), args[0] == "--radio-metrics-db");
+    return;
+}
+
 if (args.FirstOrDefault() == "--wifi-excel")
 {
     await WifiExcelReportRegression.RunAsync(args.Skip(1).ToArray());

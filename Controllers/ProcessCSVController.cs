@@ -1593,12 +1593,9 @@ public IActionResult UploadSitePrediction(
                 entity.volte_call = row.volte_call;
                 entity.band       = row.BAND;
 
-                entity.cqi = ValidParseFloat(row.CQI, out valid);
-                if (!valid && !string.IsNullOrWhiteSpace(row.CQI))
-                {
-                    errorList.Add($"Row {rowIndex} ({row.CQI}): Invalid CQI");
-                    continue;
-                }
+                // An unavailable CQI must not discard an otherwise usable measurement row.
+                // The original source value is retained in extra_json for diagnostics.
+                entity.cqi = NetworkLogRadioMetrics.ParseCqi(row.CQI);
 
                 entity.bler = row.BLER;
 
@@ -2291,6 +2288,7 @@ public IActionResult UploadSitePrediction(
             {
                 var captured = dashboardFields.Where(p => !string.IsNullOrWhiteSpace(p.Value)).ToDictionary(p => p.Key, p => p.Value);
                 if (captured.Count > 0) data["network_log_fields"] = captured;
+                NetworkLogRadioMetrics.WriteTo(data, dashboardFields);
             }
 
             return data.Count == 0 ? null : System.Text.Json.JsonSerializer.Serialize(data);

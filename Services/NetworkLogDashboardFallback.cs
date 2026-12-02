@@ -78,13 +78,13 @@ public static class NetworkLogDashboardFallback
 
     // Extra CSV headers retained at import for metrics not represented by dedicated DB columns.
     public static readonly string[] CapturedHeaders =
-    [
+    new[] {
         "PS App DL (Mbps)", "PS App UL (Mbps)", "DL THPT", "UL THPT", "NR MAC Thpt DL (Mbps)", "NR MAC Thpt UL (Mbps)",
         "LTE MAC Thpt DL (Mbps)", "LTE MAC Thpt UL (Mbps)", "NR MCS", "NR DL MCS", "DL MCS", "UL MCS", "NR CQI", "CQI", "NR DL Rank",
         "NR DL Modulation", "DL Modulation", "UL Modulation", "NR DL RB", "NR DL Slot Usage (%)", "PUSCH Tx (dBm)", "RI", "ENDC Setup",
         "qRxLevMin", "qQualMin", "qHyst", "sIntraSearchP", "sNonIntraSearchP", "threshServingLowP",
         "cellReselectionPriority", "tReselNR", "scsCommon", "ssbOffset", "coreset0", "ss0"
-    ];
+    }.Concat(NetworkLogRadioMetrics.CsvHeaders).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
     public static bool Matches(NetworkDashboardSample row, L3SummaryFilters filter)
     {

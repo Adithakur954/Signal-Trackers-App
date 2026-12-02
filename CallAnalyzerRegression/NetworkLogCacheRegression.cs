@@ -207,10 +207,11 @@ internal static class NetworkLogCacheRegression
             Check(row.dl_tpt == "26.45" && row.ul_tpt == "0.18", "Nested CSV throughput must use the existing response fields");
             using var responseExtra = JsonDocument.Parse(row.extra_json);
             Check(!responseExtra.RootElement.TryGetProperty("network_log_fields", out _)
-                && row.extra_json_data.Count == 10
+                && row.extra_json_data.Count == 11
                 && (string?)row.extra_json_data["ps_app_dl_mbps"] == "26.45"
                 && (string?)row.extra_json_data["ENDC Setup"] == "Yes"
                 && (string?)row.extra_json_data["pusch_tx"] == "-17 dBm"
+                && Convert.ToDouble(row.extra_json_data["pusch_tx_dbm"], System.Globalization.CultureInfo.InvariantCulture) == -17
                 && !row.extra_json_data.ContainsKey("PS App DL (Mbps)")
                 && !row.extra_json_data.ContainsKey("PS App UL (Mbps)")
                 && !row.extra_json_data.ContainsKey("PUSCH Tx (dBm)"),
@@ -261,7 +262,7 @@ internal static class NetworkLogCacheRegression
             method.Invoke(null, new object[] { aliasRow });
             using var normalized = JsonDocument.Parse(aliasRow.extra_json);
             Check(normalized.RootElement.EnumerateObject().Select(p => p.Name).Order().SequenceEqual(
-                    new[] { "ps_app_dl_mbps", "ps_app_ul_mbps", "pusch_tx" }.Order())
+                    new[] { "ps_app_dl_mbps", "ps_app_ul_mbps", "pusch_tx", "pusch_tx_dbm" }.Order())
                 && normalized.RootElement.GetProperty("ps_app_dl_mbps").GetInt32() == 10
                 && normalized.RootElement.GetProperty("ps_app_ul_mbps").GetInt32() == 0,
                 "Old, flat-header and mixed exports must expose identical dropdown keys while preserving canonical values including zero");
