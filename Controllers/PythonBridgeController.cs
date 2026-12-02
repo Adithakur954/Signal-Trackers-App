@@ -481,6 +481,28 @@ namespace SignalTracker.Controllers
             return Ok(new { Status = 1, Deleted = deleted });
         }
 
+        [HttpPost("DeleteLtePredictionGeoFeaturesForProject")]
+        public async Task<IActionResult> DeleteLtePredictionGeoFeaturesForProject([FromBody] DictionaryRowsBulkRequest request)
+        {
+            if (request == null || request.ProjectId <= 0)
+            {
+                return BadRequest(new { Status = 0, Message = "ProjectId is required." });
+            }
+
+            if (string.IsNullOrWhiteSpace(request.CountryCode) &&
+                Request.Query.TryGetValue("country_code", out var countryCode))
+            {
+                request.CountryCode = countryCode.ToString();
+            }
+
+            var deleted = await _pythonBridgeService.DeleteLtePredictionGeoFeaturesForProjectAsync(
+                request,
+                HttpContext.RequestAborted
+            );
+
+            return Ok(new { Status = 1, Deleted = deleted });
+        }
+
         [HttpGet("GetNextRfOptimizationScenarioId")]
         public async Task<IActionResult> GetNextRfOptimizationScenarioId([FromQuery] long projectId)
         {

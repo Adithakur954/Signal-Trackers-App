@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
+using MySqlConnector;
 using SignalTracker.DTO.PythonBridge;
 using SignalTracker.Helper;
 using SignalTracker.Models;
@@ -806,7 +807,7 @@ namespace SignalTracker.Services
                     id, session_id, timestamp, lat, lon, battery, Speed, level, apps, num_cells,
                     network, m_alpha_long, m_alpha_short, pci, rssi, rsrp, rsrq, sinr, mos, jitter,
                     latency, tac, packet_loss, dl_tpt, ul_tpt, band, bw, image_path, indoor_outdoor,
-                    nodeb_id, cell_id, earfcn, `primary`,
+                    nodeb_id, cell_id, earfcn, `primary`, extra_json,
                     primary_cell_info_1 AS __primary_cell_info_1,
                     all_neigbor_cell_info AS __all_neigbor_cell_info
                 FROM tbl_network_log
@@ -824,7 +825,7 @@ namespace SignalTracker.Services
                     id, session_id, timestamp, lat, lon, battery, Speed, level, apps, num_cells,
                     network, m_alpha_long, m_alpha_short, pci, rssi, rsrp, rsrq, sinr, mos, jitter,
                     latency, tac, packet_loss, dl_tpt, ul_tpt, band, bw, image_path, indoor_outdoor,
-                    nodeb_id, cell_id, earfcn, `primary`,
+                    nodeb_id, cell_id, earfcn, `primary`, extra_json,
                     primary_cell_info_1 AS __primary_cell_info_1,
                     all_neigbor_cell_info AS __all_neigbor_cell_info
                 FROM tbl_network_log_neighbour
@@ -2344,9 +2345,15 @@ namespace SignalTracker.Services
                     deleteStopwatch.Stop();
                 }
 
+                // Plain batched INSERT, same pattern SaveLtePredictionBaselineResultsAsync already
+                // uses successfully at this scale (10k-row batches) - no MySqlBulkCopy here any more.
+                // That API is implemented for MySQL via LOAD DATA LOCAL INFILE, which silently depends
+                // on a server-side setting (local_infile) that isn't guaranteed to be on; a plain INSERT
+                // needs no special server configuration at all, so this save can't fail that way again.
                 foreach (var batch in rows.Chunk(GeoFeatureInsertBatchSize))
                 {
                     batchIndex++;
+
                     await using var insertCommand = conn.CreateCommand();
                     insertCommand.Transaction = transaction;
                     var valuesSql = new List<string>();
@@ -2469,10 +2476,16 @@ namespace SignalTracker.Services
         {
             await using var indexCheck = conn.CreateCommand();
             indexCheck.CommandText = @"
-                SELECT COUNT(*) FROM INFORMATION_SCHEMA.STATISTICS
-                WHERE TABLE_SCHEMA = DATABASE()
-                  AND TABLE_NAME = 'lte_prediction_geo_features'
-                  AND INDEX_NAME = 'ix_lte_prediction_geo_features_project_region';";
+                SELECT COUNT(*)
+                FROM (
+                    SELECT INDEX_NAME
+                    FROM INFORMATION_SCHEMA.STATISTICS
+                    WHERE TABLE_SCHEMA = DATABASE()
+                      AND TABLE_NAME = 'lte_prediction_geo_features'
+                    GROUP BY INDEX_NAME
+                    HAVING MAX(CASE WHEN SEQ_IN_INDEX = 1 AND COLUMN_NAME = 'project_id' THEN 1 ELSE 0 END) = 1
+                       AND MAX(CASE WHEN SEQ_IN_INDEX = 2 AND COLUMN_NAME = 'region' THEN 1 ELSE 0 END) = 1
+                ) AS matching_indexes;";
 
             if (Convert.ToInt64(await indexCheck.ExecuteScalarAsync(cancellationToken)) > 0)
             {
@@ -2543,6 +2556,50 @@ namespace SignalTracker.Services
                     deleted += await command.ExecuteNonQueryAsync(cancellationToken);
                 }
 
+                await transaction.CommitAsync(cancellationToken);
+                return deleted;
+            }
+            finally
+            {
+                if (ownsContext)
+                {
+                    await contextToUse.DisposeAsync();
+                }
+            }
+        }
+
+        public async Task<int> DeleteLtePredictionGeoFeaturesForProjectAsync(
+            DictionaryRowsBulkRequest request,
+            CancellationToken cancellationToken = default
+        )
+        {
+            var contextToUse = CreateDbContextForRegion(request.Region, request.CountryCode);
+            var ownsContext = contextToUse != _db;
+            try
+            {
+                var conn = contextToUse.Database.GetDbConnection();
+                if (conn.State != ConnectionState.Open)
+                {
+                    await conn.OpenAsync(cancellationToken);
+                }
+
+                await EnsureGeoFeatureProjectRegionIndexAsync(conn, cancellationToken);
+                await using var transaction = await BeginTransactionWithReconnectAsync(
+                    conn,
+                    nameof(DeleteLtePredictionGeoFeaturesForProjectAsync),
+                    cancellationToken);
+                await using var command = conn.CreateCommand();
+                command.Transaction = transaction;
+                command.CommandTimeout = _configuration.GetValue<int?>("PythonBridge:GeoDeleteTimeoutSeconds") ?? 600;
+                command.CommandText = @"
+                    DELETE FROM lte_prediction_geo_features
+                    WHERE project_id = @project_id
+                      AND region = @region;";
+                PythonBridgeDbTool.AddParam(command, "@project_id", request.ProjectId);
+                var region = ResolveRegionOrCountry(request.Region, request.CountryCode) ?? "india";
+                PythonBridgeDbTool.AddParam(command, "@region", region.Trim().ToLowerInvariant());
+
+                var deleted = await command.ExecuteNonQueryAsync(cancellationToken);
                 await transaction.CommitAsync(cancellationToken);
                 return deleted;
             }
