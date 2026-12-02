@@ -240,18 +240,20 @@ internal class Program
 
     private static void Main(string[] args)
     {
+        var radioDatabaseCheck = args.Contains("--radio-metrics-db-check", StringComparer.Ordinal);
+        var radioDatabaseMigrate = args.Contains("--radio-metrics-db-migrate", StringComparer.Ordinal);
         var rfDatabaseCheck = args.Contains("--rf-log-db-check", StringComparer.Ordinal);
         var rfDatabaseMigrate = args.Contains("--rf-log-db-migrate", StringComparer.Ordinal);
         var rfStorageCheck = args.Contains("--rf-log-storage-check", StringComparer.Ordinal);
         var rfMobileCredentialCreate = args.Contains("--rf-mobile-credential-create", StringComparer.Ordinal);
         var rfMobileEnrollmentReview = args.Contains("--rf-mobile-enrollment-review", StringComparer.Ordinal);
-        if (new[] { rfDatabaseCheck, rfDatabaseMigrate, rfStorageCheck, rfMobileCredentialCreate, rfMobileEnrollmentReview }.Count(selected => selected) > 1)
+        if (new[] { radioDatabaseCheck, radioDatabaseMigrate, rfDatabaseCheck, rfDatabaseMigrate, rfStorageCheck, rfMobileCredentialCreate, rfMobileEnrollmentReview }.Count(selected => selected) > 1)
         {
             Console.Error.WriteLine("Run only one RF operator command at a time.");
             Environment.ExitCode = 1;
             return;
         }
-        var builder = WebApplication.CreateBuilder(args.Where(arg => arg != "--rf-log-db-check" && arg != "--rf-log-db-migrate" && arg != "--rf-log-storage-check" && arg != "--rf-mobile-credential-create" && arg != "--rf-mobile-enrollment-review").ToArray());
+        var builder = WebApplication.CreateBuilder(args.Where(arg => arg != "--radio-metrics-db-check" && arg != "--radio-metrics-db-migrate" && arg != "--rf-log-db-check" && arg != "--rf-log-db-migrate" && arg != "--rf-log-storage-check" && arg != "--rf-mobile-credential-create" && arg != "--rf-mobile-enrollment-review").ToArray());
 
         if (builder.Environment.IsDevelopment())
         {
@@ -263,6 +265,12 @@ internal class Program
                 "secrets.json");
 
             builder.Configuration.AddJsonFile(userSecretsPath, optional: true, reloadOnChange: true);
+        }
+
+        if (radioDatabaseCheck || radioDatabaseMigrate)
+        {
+            Environment.ExitCode = NetworkLogRadioSchema.RunAsync(builder.Configuration, radioDatabaseMigrate).GetAwaiter().GetResult();
+            return;
         }
 
         if (rfMobileCredentialCreate || rfMobileEnrollmentReview)

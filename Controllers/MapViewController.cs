@@ -76,6 +76,7 @@ namespace SignalTracker.Controllers
             "networklog:v38:*",
             "networklog:v39:*",
             "networklog:v40:*",
+            "networklog:v41:*",
             "latlon:dist:*",
             "n78_simple_kpi:*",
             "n78_neighbours:*",
@@ -7014,7 +7015,7 @@ private async Task<NetworkLogFullResponse> BuildNetworkLogPageCacheAsync(
             connString, whereClause, dataVersion,
             parameters = parameters.OrderBy(pair => pair.Key, StringComparer.Ordinal)
         });
-        var summaryCacheKey = "networklog:v40:summary:" +
+        var summaryCacheKey = "networklog:v41:summary:" +
             Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(summaryIdentity)));
         var cachedSummary = await NetworkLogSummaries.GetOrCreateAsync(summaryCacheKey, _redis, async () =>
         {
@@ -7229,6 +7230,39 @@ private async Task<List<NetworkLogCacheRow>> GetMainDataOnlyEF(
     var rows = await query.OrderBy(log => log.timestamp)
         .Select(log => new NetworkLogCacheRow
         {
+            dl_cqi = log.dl_cqi,
+            ul_cqi = log.ul_cqi,
+            nr_dl_cqi = log.nr_dl_cqi,
+            nr_ul_cqi = log.nr_ul_cqi,
+            lte_dl_cqi = log.lte_dl_cqi,
+            lte_ul_cqi = log.lte_ul_cqi,
+            dl_mcs = log.dl_mcs,
+            ul_mcs = log.ul_mcs,
+            nr_dl_mcs = log.nr_dl_mcs,
+            nr_ul_mcs = log.nr_ul_mcs,
+            lte_dl_mcs = log.lte_dl_mcs,
+            lte_ul_mcs = log.lte_ul_mcs,
+            dl_bler = log.dl_bler,
+            ul_bler = log.ul_bler,
+            nr_dl_bler = log.nr_dl_bler,
+            nr_ul_bler = log.nr_ul_bler,
+            nr_dl_bler_init = log.nr_dl_bler_init,
+            lte_dl_bler = log.lte_dl_bler,
+            lte_ul_bler = log.lte_ul_bler,
+            pusch_tx_dbm = log.pusch_tx_dbm,
+            pucch_tx_dbm = log.pucch_tx_dbm,
+            dl_rank = log.dl_rank,
+            ul_rank = log.ul_rank,
+            nr_dl_rank = log.nr_dl_rank,
+            nr_ul_rank = log.nr_ul_rank,
+            lte_dl_rank_max = log.lte_dl_rank_max,
+            lte_ul_rank = log.lte_ul_rank,
+            dl_mod = log.dl_mod,
+            ul_mod = log.ul_mod,
+            nr_dl_mod = log.nr_dl_mod,
+            nr_ul_mod = log.nr_ul_mod,
+            lte_dl_mod = log.lte_dl_mod,
+            lte_ul_mod = log.lte_ul_mod,
             id = log.id,
             session_id = log.session_id ?? 0,
             timestamp = log.timestamp,
@@ -7375,7 +7409,8 @@ private async Task<List<NetworkLogCacheRow>> GetMainDataOnlyRaw(
                 pci, rssi, rsrp, rsrq, sinr, mos, jitter, latency, tac,
                 packet_loss, dl_tpt, ul_tpt, band, image_path,
                 indoor_outdoor, nodeb_id, cell_id,
-                primary_cell_info_1, earfcn, extra_json, direction, ta, channel
+                primary_cell_info_1, earfcn, extra_json, direction, ta, channel,
+                {NetworkLogRadioMetrics.SqlProjection()}
             FROM tbl_network_log
             WHERE {dataWhereClause}
             ORDER BY timestamp, id
@@ -7402,7 +7437,8 @@ private async Task<List<NetworkLogCacheRow>> GetMainDataOnlyRaw(
                 THEN 'wifi'
                 ELSE 'network'
             END AS connection_type,
-            bp.primary_cell_info_1, bp.earfcn, bp.extra_json, bp.direction, bp.ta, bp.channel
+            bp.primary_cell_info_1, bp.earfcn, bp.extra_json, bp.direction, bp.ta, bp.channel,
+            {NetworkLogRadioMetrics.SqlProjection("bp")}
         FROM base_page bp
         ORDER BY bp.timestamp, bp.id;";
 
@@ -7414,6 +7450,7 @@ private async Task<List<NetworkLogCacheRow>> GetMainDataOnlyRaw(
     cmd.Parameters.AddWithValue("@offset", offset);
 
     using var rd = await cmd.ExecuteReaderAsync();
+    var radioOrdinals = NetworkLogRadioMetrics.ReaderOrdinals(rd);
     while (await rd.ReadAsync())
     {
         rows.Add(new NetworkLogCacheRow
@@ -7458,6 +7495,7 @@ private async Task<List<NetworkLogCacheRow>> GetMainDataOnlyRaw(
             ta = rd.IsDBNull(37) ? "" : Convert.ToString(rd.GetValue(37), CultureInfo.InvariantCulture) ?? "",
             channel = rd.IsDBNull(38) ? "" : rd.GetString(38)
         });
+        NetworkLogRadioMetrics.ReadColumns(rows[^1], rd, radioOrdinals);
     }
 
     Backfill5GNetworkLogFields(rows);
@@ -7905,7 +7943,7 @@ private string BuildNetworkLogCacheKey(
         : "no_project";
     string versionKey = NormalizeCacheKeyPart(dataVersion);
 
-    return $"networklog:v40:{GetProjectListCacheScope()}:{sortedSessionIds}:{providerKey}:{networkTypeKey}:{fromKey}:{toKey}:{projectKey}:{versionKey}";
+    return $"networklog:v41:{GetProjectListCacheScope()}:{sortedSessionIds}:{providerKey}:{networkTypeKey}:{fromKey}:{toKey}:{projectKey}:{versionKey}";
 }
 
 private static string CleanProviderDisplayName(string value)
@@ -7962,10 +8000,12 @@ private static void ApplyNetworkLogExtraJsonFallbacks(NetworkLogCacheRow row)
     using (doc)
     {
         var root = doc.RootElement;
+        NetworkLogRadioMetrics.FillMissingColumns(row, root);
         foreach (var property in root.EnumerateObject())
             row.extra_json_data[property.Name] = JsonElementToPlainValue(property.Value);
-        if (normalized)
-            row.extra_json = root.GetRawText();
+        if (normalized) row.extra_json = root.GetRawText();
+        if (NetworkLogRadioMetrics.AddApiFields(row, row.extra_json_data))
+            row.extra_json = System.Text.Json.JsonSerializer.Serialize(row.extra_json_data);
         row.dl_tpt = PreferExistingOrJson(row.dl_tpt, root, "ps_app_dl_mbps", "wire_dl_mbps", "pdcp_dl_mbps", "lte_mac_dl_mbps", "lte_mac_dl_delivered_mbps", "dl_tpt");
         row.ul_tpt = PreferExistingOrJson(row.ul_tpt, root, "ps_app_ul_mbps", "wire_ul_mbps", "lte_mac_ul_mbps", "lte_mac_ul_delivered_mbps", "ul_tpt");
         row.rsrp ??= ToFloat(FirstJsonNumber(root, default, "disp_rsrp_dbm", "disp_dbm"));
@@ -8779,7 +8819,7 @@ private sealed class HandoverPrimaryCandidate
     public double? lon { get; set; }
 }
 
-public class NetworkLogCacheRow : WifiNetworkLogFields
+public partial class NetworkLogCacheRow : WifiNetworkLogFields
 {
     public int id { get; set; }
     public int session_id { get; set; }

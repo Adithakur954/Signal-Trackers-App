@@ -6,6 +6,7 @@ using System.Text.RegularExpressions;
 using CsvHelper;
 using CsvHelper.Configuration;
 using Microsoft.Extensions.Configuration;
+using Microsoft.EntityFrameworkCore;
 using MySqlConnector;
 using SignalTracker.Controllers;
 using SignalTracker.Models;
@@ -44,16 +45,21 @@ internal static class NetworkLogRadioMetricsRegression
                     var manualRow = csv.GetRecord(ManualRowType)!;
                     var fields = Captured(csv);
                     var manual = (string)ManualSerialize.Invoke(null, [manualRow, fields])!;
+                    var manualEntity = new tbl_network_log { extra_json = manual };
+                    NetworkLogRadioMetrics.ApplyTo(manualEntity, fields);
                     var zip = (tbl_network_log)ZipBuild.Invoke(null, [csv, map, 17, 23, time, 0f, 0f])!;
-                    using var expected = JsonDocument.Parse(manual);
-                    using var actual = JsonDocument.Parse(zip.extra_json!);
+                    using var expected = JsonDocument.Parse(SnapshotJson(manualEntity));
+                    using var actual = JsonDocument.Parse(SnapshotJson(zip));
+                    using var stored = JsonDocument.Parse(zip.extra_json!);
+                    Check(NetworkLogRadioMetrics.ColumnTypes.Keys.All(key => !stored.RootElement.TryGetProperty(key, out _)),
+                        "Typed radio values belong in columns, not JSON root null placeholders.");
                     foreach (var property in expected.RootElement.EnumerateObject().Where(p => !IsMetadata(p.Name)))
                         Check(actual.RootElement.TryGetProperty(property.Name, out var value) && value.GetRawText() == property.Value.GetRawText(),
                             "Manual and ZIP imports preserve identical typed radio fields: " + property.Name);
-                    var api = Normalize(zip.extra_json!);
+                    var api = Normalize(zip);
                     foreach (var property in actual.RootElement.EnumerateObject().Where(p => !IsMetadata(p.Name)))
                     {
-                        using var response = JsonDocument.Parse(api.extra_json!);
+                        using var response = JsonDocument.Parse(JsonSerializer.Serialize(api));
                         Check(response.RootElement.GetProperty(property.Name).GetRawText() == property.Value.GetRawText(),
                             "API retains stored metric type/value: " + property.Name);
                     }
@@ -64,12 +70,12 @@ internal static class NetworkLogRadioMetricsRegression
             var summary = records.GroupBy(record => record.Path).Select(group => new
             {
                 file = group.Key, rows = group.Count(),
-                metrics = Counts(group.Select(record => record.Zip.extra_json!))
+                metrics = Counts(group.Select(record => SnapshotJson(record.Zip)))
             }).ToArray();
             Directory.CreateDirectory("artifacts/radio-metrics-check");
             File.WriteAllText("artifacts/radio-metrics-check/archive-results.json", JsonSerializer.Serialize(summary, new JsonSerializerOptions { WriteIndented = true }));
             Console.WriteLine($"Actual archive: {records.Count} valid CSV rows across {summary.Length} files; both import serializers and API normalization agree.");
-            foreach (var metric in Counts(records.Select(record => record.Zip.extra_json!)))
+            foreach (var metric in Counts(records.Select(record => SnapshotJson(record.Zip))))
                 Console.WriteLine($"  {metric.Key}: {metric.Value} populated values");
         }
         if (database) await DatabaseChecks(records);
@@ -83,9 +89,11 @@ internal static class NetworkLogRadioMetricsRegression
         Check(csv.Read() && csv.ReadHeader() && csv.Read(), "Fixture row loads.");
         var row = csv.GetRecord(ManualRowType)!;
         var manual = (string)ManualSerialize.Invoke(null, [row, Captured(csv)])!;
+        var manualEntity = new tbl_network_log { extra_json = manual };
+        NetworkLogRadioMetrics.ApplyTo(manualEntity, Captured(csv));
         var map = (Dictionary<string, int>)ZipMap.Invoke(null, [csv.HeaderRecord!])!;
         var zip = (tbl_network_log)ZipBuild.Invoke(null, [csv, map, 17, 23, DateTime.UtcNow, 0f, 0f])!;
-        foreach (var stored in new[] { manual, zip.extra_json! })
+        foreach (var stored in new[] { SnapshotJson(manualEntity), SnapshotJson(zip) })
         {
             using var json = JsonDocument.Parse(stored);
             var root = json.RootElement;
@@ -108,6 +116,35 @@ internal static class NetworkLogRadioMetricsRegression
                 && response.RootElement.GetProperty("pusch_tx_dbm").GetDouble() == -4, "Legacy power string remains compatible alongside typed dBm.");
         }
         Check(zip.ta == "7" && zip.cqi == 0 && zip.session_id == 17 && zip.company_id == 23, "Timing advance, zero CQI and authorized row scope remain separate.");
+        foreach (var type in new[] { typeof(ProcessCSVController), typeof(ZipImportService) })
+        {
+            var neighbour = (tbl_network_log_neighbour)type.GetMethod("ToNeighbourLog", PrivateStatic)!.Invoke(null, [zip])!;
+            Check(SnapshotJson(neighbour) == SnapshotJson(zip), "Neighbour conversion preserves dedicated columns for " + type.Name);
+        }
+        var direct = Normalize(new tbl_network_log { nr_dl_bler = 0, pucch_tx_dbm = -4, nr_dl_mod = "64QAM", extra_json = "{}" });
+        foreach (var response in new[] { JsonSerializer.Serialize(direct), Newtonsoft.Json.JsonConvert.SerializeObject(direct) })
+        {
+            using var json = JsonDocument.Parse(response);
+            Check(json.RootElement.GetProperty("nr_dl_bler").GetDouble() == 0
+                && json.RootElement.GetProperty("pucch_tx_dbm").GetDouble() == -4
+                && json.RootElement.GetProperty("nr_dl_mod").GetString() == "64QAM"
+                && json.RootElement.GetProperty("ul_mcs").ValueKind == JsonValueKind.Null,
+                "GetNetworkLog returns explicit top-level columns even without source JSON.");
+        }
+        var authoritative = Normalize(new tbl_network_log { nr_dl_bler = 0, extra_json = """{"nr_dl_bler":12}""" });
+        Check(authoritative.nr_dl_bler == 0 && Convert.ToDouble(authoritative.extra_json_data["nr_dl_bler"]) == 0,
+            "A real column, including zero, takes priority over historical JSON.");
+        using (var context = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseMySql("Server=localhost;Database=radio_test", new MySqlServerVersion(new Version(8,0,29))).Options))
+        {
+            foreach(var entity in new[]{typeof(tbl_network_log),typeof(tbl_network_log_neighbour)})
+                foreach(var column in NetworkLogRadioMetrics.ColumnTypes)
+                {
+                    var property=context.Model.FindEntityType(entity)!.FindProperty(column.Key);
+                    Check(property != null && property.IsNullable && property.GetColumnType()==column.Value,
+                        "EF maps the dedicated nullable column: "+entity.Name+"."+column.Key);
+                }
+        }
         var empty = new Dictionary<string, object?>();
         NetworkLogRadioMetrics.WriteTo(empty, new Dictionary<string, string?>
         {
@@ -154,6 +191,19 @@ internal static class NetworkLogRadioMetricsRegression
         var row=new MapViewController.NetworkLogCacheRow {extra_json=json};
         ApiNormalize.Invoke(null,[row]);return row;
     }
+    private static MapViewController.NetworkLogCacheRow Normalize(tbl_network_log source)
+    {
+        var row=new MapViewController.NetworkLogCacheRow {extra_json=source.extra_json ?? ""};
+        NetworkLogRadioMetrics.CopyTo(source,row);ApiNormalize.Invoke(null,[row]);return row;
+    }
+    private static string SnapshotJson(INetworkLogRadioFields row)
+    {
+        var extra=row is tbl_network_log main ? main.extra_json : row is tbl_network_log_neighbour neighbour ? neighbour.extra_json : null;
+        var values=string.IsNullOrWhiteSpace(extra) ? new Dictionary<string,object?>()
+            : JsonSerializer.Deserialize<Dictionary<string,object?>>(extra)!;
+        foreach(var property in typeof(INetworkLogRadioFields).GetProperties()) values[property.Name]=property.GetValue(row);
+        return JsonSerializer.Serialize(values);
+    }
     private static Dictionary<string,int> Counts(IEnumerable<string> rows)
     {
         var counts=new SortedDictionary<string,int>();
@@ -184,41 +234,62 @@ internal static class NetworkLogRadioMetricsRegression
             var table="radio_metric_check_"+Guid.NewGuid().ToString("N");
             // Connection-local table only, matching the deployed storage column type. No live rows or migrations are touched.
             await using(var create=new MySqlCommand($"CREATE TEMPORARY TABLE `{table}` LIKE tbl_network_log",connection)) await create.ExecuteNonQueryAsync();
+            var existingColumns=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            await using(var columns=new MySqlCommand($"SHOW COLUMNS FROM `{table}`",connection))
+            {
+                await using var reader=await columns.ExecuteReaderAsync();
+                while(await reader.ReadAsync()) existingColumns.Add(reader.GetString(0));
+            }
+            var missing=NetworkLogRadioMetrics.ColumnTypes.Where(column=>!existingColumns.Contains(column.Key)).ToArray();
+            if(missing.Length>0)
+            {
+                await using var alter=new MySqlCommand($"ALTER TABLE `{table}` "+string.Join(", ",missing.Select(column=>$"ADD COLUMN `{column.Key}` {column.Value} NULL")),connection);
+                await alter.ExecuteNonQueryAsync();
+            }
             await using(var verify=new MySqlCommand($"SHOW CREATE TABLE `{table}`",connection))
             {
                 await using var reader=await verify.ExecuteReaderAsync();
                 Check(await reader.ReadAsync() && reader.GetString(1).Contains("CREATE TEMPORARY TABLE",StringComparison.OrdinalIgnoreCase),"Writes must target a verified temporary table.");
             }
             await using var transaction=await connection.BeginTransactionAsync();
-            foreach(var batch in records.Chunk(100))
+            var properties=NetworkLogRadioMetrics.ColumnTypes.Keys.Select(key=>typeof(INetworkLogRadioFields).GetProperty(key)!).ToArray();
+            foreach(var batch in records.Chunk(50))
             {
                 await using var insert=new MySqlCommand {Connection=connection,Transaction=transaction};
                 var values=new List<string>();int index=0;
                 foreach(var record in batch)
                 {
-                    values.Add($"(@session{index},@company{index},@time{index},@network{index},@band{index},@json{index})");
+                    values.Add($"(@session{index},@company{index},@time{index},@network{index},@band{index},@json{index},"+
+                        string.Join(",",properties.Select((property,pi)=>$"@radio{index}_{pi}"))+")");
                     insert.Parameters.AddWithValue("@session"+index,record.Zip.session_id);
                     insert.Parameters.AddWithValue("@company"+index,record.Zip.company_id);
                     insert.Parameters.AddWithValue("@time"+index,record.Zip.timestamp);
                     insert.Parameters.AddWithValue("@network"+index,record.Zip.network);
                     insert.Parameters.AddWithValue("@band"+index,record.Zip.band);
                     insert.Parameters.AddWithValue("@json"+index,record.Zip.extra_json);
+                    for(var pi=0;pi<properties.Length;pi++) insert.Parameters.AddWithValue($"@radio{index}_{pi}",properties[pi].GetValue(record.Zip) ?? DBNull.Value);
                     index++;
                 }
-                insert.CommandText=$"INSERT INTO `{table}` (session_id,company_id,timestamp,network,band,extra_json) VALUES "+string.Join(',',values);
+                insert.CommandText=$"INSERT INTO `{table}` (session_id,company_id,timestamp,network,band,extra_json,"+NetworkLogRadioMetrics.SqlProjection()+") VALUES "+string.Join(',',values);
                 await insert.ExecuteNonQueryAsync();
             }
-            await using(var read=new MySqlCommand($"SELECT extra_json FROM `{table}` ORDER BY id",connection,transaction))
+            await using(var read=new MySqlCommand($"SELECT extra_json,"+NetworkLogRadioMetrics.SqlProjection()+$" FROM `{table}` ORDER BY id",connection,transaction))
             {
                 await using var reader=await read.ExecuteReaderAsync();int i=0;
+                var ordinals=NetworkLogRadioMetrics.ReaderOrdinals(reader);
                 while(await reader.ReadAsync())
                 {
-                    Check(reader.GetString(0)==records[i].Zip.extra_json,"Database must retain the exact stored source and typed JSON.");i++;
+                    Check(reader.GetString(0)==records[i].Zip.extra_json,"Original metadata/source must survive storage.");
+                    var stored=new MapViewController.NetworkLogCacheRow();
+                    NetworkLogRadioMetrics.ReadColumns(stored,reader,ordinals);
+                    foreach(var property in properties)
+                        Check(Equals(property.GetValue(stored),property.GetValue(records[i].Zip)),"Typed database column round-trip: "+property.Name);
+                    i++;
                 }
                 Check(i==records.Count,"Every actual CSV row must survive the database round-trip.");
             }
             await transaction.RollbackAsync();
-            Console.WriteLine($"{region}: {records.Count} actual archive rows persisted and read back in a connection-local temporary table; rolled back. No live session rows changed.");
+            Console.WriteLine($"{region}: {records.Count} actual archive rows persisted and read back in 33 dedicated columns in a temporary table; rolled back. No live session rows changed.");
         }
     }
 }

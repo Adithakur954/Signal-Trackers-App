@@ -528,7 +528,7 @@ namespace SignalTracker.Services.ZipImport
             var mcc = ParseInt(GetField(csv, map, "MCC", "m_mcc"));
             var mnc = ParseInt(GetField(csv, map, "MNC", "m_mnc"));
 
-            return new tbl_network_log
+            var entity = new tbl_network_log
             {
                 session_id = sessionId,
                 company_id = companyId,
@@ -598,11 +598,15 @@ namespace SignalTracker.Services.ZipImport
                 bw = GetField(csv, map, "bw", "BW"),
                 extra_json = BuildNetworkLogExtraJson(csv, map)
             };
+            var radioSource = map.Where(column => CapturedNetworkHeaders.Contains(column.Key)).ToDictionary(
+                column => csv.HeaderRecord![column.Value].Trim(), column => GetField(csv, map, csv.HeaderRecord![column.Value]));
+            NetworkLogRadioMetrics.ApplyTo(entity, radioSource);
+            return entity;
         }
 
         private static tbl_network_log_neighbour ToNeighbourLog(tbl_network_log source)
         {
-            return new tbl_network_log_neighbour
+            var neighbour = new tbl_network_log_neighbour
             {
                 primary = source.primary ?? "No",
                 network_id = source.network_id,
@@ -656,6 +660,8 @@ namespace SignalTracker.Services.ZipImport
                 extra_json = source.extra_json,
                 Speed = source.Speed
             };
+            NetworkLogRadioMetrics.CopyTo(source, neighbour);
+            return neighbour;
         }
 
         private static string? BuildNetworkLogExtraJson(CsvReader csv, Dictionary<string, int> map)
@@ -670,17 +676,14 @@ namespace SignalTracker.Services.ZipImport
             AddExtraValue(data, "cs", GetField(csv, map, "CS"));
             AddExtraValue(data, "ps", GetField(csv, map, "PS"));
             var captured = new SortedDictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-            var radioSource = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
             foreach (var column in map)
             {
                 if (!CapturedNetworkHeaders.Contains(column.Key)) continue;
                 var header = csv.HeaderRecord![column.Value].Trim();
                 var value = GetField(csv, map, header);
-                radioSource[header] = value;
                 if (!string.IsNullOrWhiteSpace(value)) captured[header] = value;
             }
             if (captured.Count > 0) data["network_log_fields"] = captured;
-            NetworkLogRadioMetrics.WriteTo(data, radioSource);
             return data.Count == 0 ? null : JsonSerializer.Serialize(data);
         }
 

@@ -1472,8 +1472,10 @@ public IActionResult UploadSitePrediction(
                         .Any(name => SignalTracker.Services.NetworkLogDashboardFallback.Normalize(name) == SignalTracker.Services.NetworkLogDashboardFallback.Normalize(h.header)))
                     .GroupBy(h => h.header.Trim(), StringComparer.OrdinalIgnoreCase)
                     .Select(group => group.First().index).ToArray();
-                entity.extra_json = BuildNetworkLogExtraJson(row, dashboardFieldIndexes.ToDictionary(
-                    index => csv.HeaderRecord![index].Trim(), index => csv.GetField(index)));
+                var capturedFields = dashboardFieldIndexes.ToDictionary(
+                    index => csv.HeaderRecord![index].Trim(), index => csv.GetField(index));
+                entity.extra_json = BuildNetworkLogExtraJson(row, capturedFields);
+                NetworkLogRadioMetrics.ApplyTo(entity, capturedFields);
 
                 entity.dls        = row.dls;
                 entity.uls        = row.uls;
@@ -2288,7 +2290,6 @@ public IActionResult UploadSitePrediction(
             {
                 var captured = dashboardFields.Where(p => !string.IsNullOrWhiteSpace(p.Value)).ToDictionary(p => p.Key, p => p.Value);
                 if (captured.Count > 0) data["network_log_fields"] = captured;
-                NetworkLogRadioMetrics.WriteTo(data, dashboardFields);
             }
 
             return data.Count == 0 ? null : System.Text.Json.JsonSerializer.Serialize(data);
@@ -2644,7 +2645,7 @@ public IActionResult UploadSitePrediction(
 
         private static tbl_network_log_neighbour ToNeighbourLog(tbl_network_log source)
         {
-            return new tbl_network_log_neighbour
+            var neighbour = new tbl_network_log_neighbour
             {
                 primary = source.primary ?? "No",
                 network_id = source.network_id,
@@ -2698,6 +2699,8 @@ public IActionResult UploadSitePrediction(
                 extra_json = source.extra_json,
                 Speed = source.Speed
             };
+            NetworkLogRadioMetrics.CopyTo(source, neighbour);
+            return neighbour;
         }
 
         [NonAction]
