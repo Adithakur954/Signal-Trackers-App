@@ -2,14 +2,10 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using System.Data.Common;
-using System.Reflection;
-using SignalTracker.Models;
-using Microsoft.EntityFrameworkCore;
 
 namespace SignalTracker.Services;
 
-/// <summary>Typed radio plot values stored in dedicated per-measurement database columns.
+/// <summary>Normalize captured radio measurements for plotting and API responses.
 /// Generic/LTE/NR values stay separate; unavailable measurements are never fabricated.</summary>
 public static class NetworkLogRadioMetrics
 {
@@ -60,69 +56,11 @@ public static class NetworkLogRadioMetrics
         .SelectMany(metric => new[] { metric.Key }.Concat(metric.Headers))
         .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     private static readonly HashSet<string> MetricNames = Metrics.SelectMany(metric => metric.Names).ToHashSet(StringComparer.Ordinal);
-    private static readonly PropertyInfo[] Properties = Metrics.Select(metric => typeof(INetworkLogRadioFields).GetProperty(metric.Key)!).ToArray();
-    public static IReadOnlyDictionary<string, string> ColumnTypes { get; } = Metrics.ToDictionary(metric => metric.Key,
-        metric => metric.Kind == Kind.Modulation ? "VARCHAR(16)" : metric.Kind is Kind.Bler or Kind.Power ? "DOUBLE" : "SMALLINT");
-
-    public static void ApplyTo(INetworkLogRadioFields row, IReadOnlyDictionary<string, string?> source)
-    {
-        var values = new Dictionary<string, object?>();
-        WriteTo(values, source);
-        foreach (var property in Properties)
-            if (values.TryGetValue(property.Name, out var value)) Set(property, row, value);
-    }
-
-    public static void CopyTo(INetworkLogRadioFields source, INetworkLogRadioFields target)
-    {
-        foreach (var property in Properties) property.SetValue(target, property.GetValue(source));
-    }
-
-    public static void ConfigureModel(Microsoft.EntityFrameworkCore.Metadata.Builders.EntityTypeBuilder entity)
-    {
-        foreach (var column in ColumnTypes) entity.Property(column.Key).HasColumnType(column.Value).IsRequired(false);
-    }
-
-    public static string SqlProjection(string? alias = null) => string.Join(", ", ColumnTypes.Keys
-        .Select(key => (alias == null ? "" : alias + ".") + "`" + key + "`"));
-    public static int[] ReaderOrdinals(DbDataReader reader) => Properties.Select(property => reader.GetOrdinal(property.Name)).ToArray();
-    public static void ReadColumns(INetworkLogRadioFields row, DbDataReader reader, int[] ordinals)
-    {
-        for (var i = 0; i < Properties.Length; i++) Set(Properties[i], row,
-            reader.IsDBNull(ordinals[i]) ? null : reader.GetValue(ordinals[i]));
-    }
-
-    public static void FillMissingColumns(INetworkLogRadioFields row, JsonElement legacy)
-    {
-        var fields = new Dictionary<string, string?>();
-        foreach (var property in legacy.EnumerateObject()) fields[property.Name] = Scalar(property.Value);
-        var values = new Dictionary<string, object?>();
-        WriteTo(values, fields);
-        foreach (var property in Properties)
-            if (property.GetValue(row) == null && values.TryGetValue(property.Name, out var value)) Set(property, row, value);
-    }
-
-    public static bool AddApiFields(INetworkLogRadioFields row, IDictionary<string, object?> extra)
-    {
-        var changed = false;
-        foreach (var property in Properties)
-            if (property.GetValue(row) is { } value)
-            {
-                if (extra.TryGetValue(property.Name, out var old) && old != null
-                    && (Equals(old, value) || (old is not string and not bool && value is not string
-                        && Convert.ToDouble(old, CultureInfo.InvariantCulture) == Convert.ToDouble(value, CultureInfo.InvariantCulture)))) continue;
-                extra[property.Name] = value;
-                changed = true;
-            }
-        return changed;
-    }
-
-    private static void Set(PropertyInfo property, INetworkLogRadioFields row, object? value) => property.SetValue(row,
-        value == null ? null : Convert.ChangeType(value, Nullable.GetUnderlyingType(property.PropertyType) ?? property.PropertyType, CultureInfo.InvariantCulture));
 
     public static bool HasMetrics(JsonElement root) => root.ValueKind == JsonValueKind.Object
         && root.EnumerateObject().Any(property => MetricNames.Contains(Normalize(property.Name)));
 
-    /// <summary>Parse values by source header for assignment to dedicated columns.
+    /// <summary>Resolve source headers to normalized numbers/labels for API consumers.
     /// A supplied but blank/invalid header gets JSON null. An absent header creates no invented reading.</summary>
     public static void WriteTo(IDictionary<string, object?> destination, IReadOnlyDictionary<string, string?>? source)
     {

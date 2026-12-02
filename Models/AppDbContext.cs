@@ -162,7 +162,6 @@ namespace SignalTracker.Models
             {
                 e.HasKey(x => x.id);
                 e.ToTable("tbl_network_log");
-                NetworkLogRadioMetrics.ConfigureModel(e);
                 e.Property(x => x.mci).HasColumnType("text");
                 e.Ignore(x => x.speed);
                 e.HasIndex(x => x.session_id).HasDatabaseName("idx_networklog_session_id");
@@ -178,7 +177,6 @@ namespace SignalTracker.Models
             {
                 e.HasKey(x => x.id);
                 e.ToTable("tbl_network_log_neighbour");
-                NetworkLogRadioMetrics.ConfigureModel(e);
                 e.Property(x => x.mci).HasColumnType("text");
                 e.Ignore(x => x.speed);
             });

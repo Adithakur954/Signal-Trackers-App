@@ -1472,10 +1472,8 @@ public IActionResult UploadSitePrediction(
                         .Any(name => SignalTracker.Services.NetworkLogDashboardFallback.Normalize(name) == SignalTracker.Services.NetworkLogDashboardFallback.Normalize(h.header)))
                     .GroupBy(h => h.header.Trim(), StringComparer.OrdinalIgnoreCase)
                     .Select(group => group.First().index).ToArray();
-                var capturedFields = dashboardFieldIndexes.ToDictionary(
-                    index => csv.HeaderRecord![index].Trim(), index => csv.GetField(index));
-                entity.extra_json = BuildNetworkLogExtraJson(row, capturedFields);
-                NetworkLogRadioMetrics.ApplyTo(entity, capturedFields);
+                entity.extra_json = BuildNetworkLogExtraJson(row, dashboardFieldIndexes.ToDictionary(
+                    index => csv.HeaderRecord![index].Trim(), index => csv.GetField(index)));
 
                 entity.dls        = row.dls;
                 entity.uls        = row.uls;
@@ -2645,7 +2643,7 @@ public IActionResult UploadSitePrediction(
 
         private static tbl_network_log_neighbour ToNeighbourLog(tbl_network_log source)
         {
-            var neighbour = new tbl_network_log_neighbour
+            return new tbl_network_log_neighbour
             {
                 primary = source.primary ?? "No",
                 network_id = source.network_id,
@@ -2699,8 +2697,6 @@ public IActionResult UploadSitePrediction(
                 extra_json = source.extra_json,
                 Speed = source.Speed
             };
-            NetworkLogRadioMetrics.CopyTo(source, neighbour);
-            return neighbour;
         }
 
         [NonAction]

@@ -365,7 +365,7 @@ public class tbl_company_license_grant_history
 }
 
     // ========================= Network Logs =========================
-    public partial class tbl_network_log
+    public class tbl_network_log
     {
 
         public int id { get; set; }
@@ -491,7 +491,7 @@ public class N78NeighbourSimpleDto
 }
 
 
-  public partial class tbl_network_log_neighbour
+  public class tbl_network_log_neighbour
     {
           public  string? primary{get;set;}
 
