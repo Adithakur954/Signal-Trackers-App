@@ -347,6 +347,7 @@ public L3EventController(
             [FromQuery(Name = "project_id")] int? projectIdAlt = null,
             [FromQuery] string? sessionIds = null,
             [FromQuery(Name = "session_ids")] string? sessionIdsAlt = null,
+            [FromQuery] bool previewOnly = false,
             CancellationToken cancellationToken = default)
         {
             var selectedProjectId = projectId ?? projectIdAlt;
@@ -356,7 +357,6 @@ public L3EventController(
             var requestedSessionText = FirstNonBlank(sessionIds, sessionIdsAlt);
             var requestedSessionIds = ParseSessionIds(requestedSessionText);
             var hasExplicitSessionSelection = requestedSessionIds.Count > 0;
-            var restrictToSelectedSessions = hasExplicitSessionSelection;
             if (!string.IsNullOrWhiteSpace(requestedSessionText) && requestedSessionIds.Count == 0)
                 return BadRequest(new { status = 0, message = "sessionIds must contain positive numeric session IDs." });
 
@@ -385,7 +385,7 @@ public L3EventController(
                 .AsNoTracking()
                 .Where(session => session.id.HasValue);
 
-            if (restrictToSelectedSessions)
+            if (hasExplicitSessionSelection)
             {
                 sessionsQuery = sessionsQuery.Where(session => requestedSessionIds.Contains(session.id!.Value));
             }
@@ -414,8 +414,12 @@ public L3EventController(
             if (!hasExplicitSessionSelection)
             {
                 sessionsQuery = sessionsQuery.Where(session => session.id!.Value > lastImportedSessionId);
-                if (projectSessionIds is { Count: > 0 })
-                    sessionsQuery = sessionsQuery.Where(session => projectSessionIds.Contains(session.id!.Value));
+                if (projectSessionIds != null)
+                {
+                    sessionsQuery = projectSessionIds.Count == 0
+                        ? sessionsQuery.Where(session => false)
+                        : sessionsQuery.Where(session => projectSessionIds.Contains(session.id!.Value));
+                }
             }
 
             var sessions = await sessionsQuery
@@ -433,7 +437,7 @@ public L3EventController(
                 .OrderBy(session => session.Id)
                 .ToListAsync(cancellationToken);
 
-            if (!hasExplicitSessionSelection)
+            if (previewOnly)
             {
                 return Ok(new
                 {
