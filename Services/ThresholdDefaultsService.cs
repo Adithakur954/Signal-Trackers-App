@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using MySqlConnector;
 using SignalTracker.Models;
 
 namespace SignalTracker.Services;
@@ -19,7 +20,11 @@ public sealed class ThresholdDefaultsService
             throw new ArgumentOutOfRangeException(nameof(userId));
 
         await EnsureReportAcceptanceColumnAsync(cancellationToken);
+        await EnsureUserThresholdsAsync(userId, cancellationToken);
+    }
 
+    internal async Task EnsureUserThresholdsAsync(int userId, CancellationToken cancellationToken = default)
+    {
         var existing = await _db.thresholds
             .FirstOrDefaultAsync(x => x.user_id == userId && x.is_default == 0, cancellationToken);
         if (existing != null)
@@ -42,7 +47,7 @@ public sealed class ThresholdDefaultsService
         await _db.SaveChangesAsync(cancellationToken);
     }
 
-    private async Task EnsureReportAcceptanceColumnAsync(CancellationToken cancellationToken)
+    internal async Task EnsureReportAcceptanceColumnAsync(CancellationToken cancellationToken)
     {
         var conn = _db.Database.GetDbConnection();
         var shouldClose = conn.State != System.Data.ConnectionState.Open;
@@ -63,7 +68,14 @@ WHERE TABLE_SCHEMA = DATABASE()
 
             await using var alter = conn.CreateCommand();
             alter.CommandText = "ALTER TABLE `thresholds` ADD COLUMN `report_acceptance_json` LONGTEXT NULL;";
-            await alter.ExecuteNonQueryAsync(cancellationToken);
+            try
+            {
+                await alter.ExecuteNonQueryAsync(cancellationToken);
+            }
+            catch (MySqlException ex) when (ex.ErrorCode == MySqlErrorCode.DuplicateFieldName)
+            {
+                // Another request added the column after the schema check.
+            }
         }
         finally
         {

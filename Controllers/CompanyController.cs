@@ -220,91 +220,97 @@ namespace SignalTracker.Controllers
                     if (string.IsNullOrEmpty(request.password))
                         return BadRequest(new { Status = 0, Message = "Password is required for new companies" });
 
-                    await using var createTransaction = await _db.Database.BeginTransactionAsync();
-
                     string hashedPassword = PasswordSecurity.HashPassword(request.password);
-
-                    // C. Generate  Company Code
-                    string companyCode;
-                    do
-                    {
-                        companyCode = new Random().Next(1000, 9999).ToString();
-                    }
-                    while (await _db.tbl_company.AnyAsync(x => x.company_code == companyCode));
-
                     string token = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+                    string companyUid = Guid.NewGuid().ToString();
+                    var requestAborted = HttpContext.RequestAborted;
+                    // MySQL can implicitly commit a transaction when altering a table.
+                    await _thresholdDefaults.EnsureReportAcceptanceColumnAsync(requestAborted);
 
-                    // D. Create Company Object
-                    var company = new tbl_company
-                    {
-                        company_name = request.company_name,
-                        contact_person = request.contact_person,
-                        mobile = request.mobile,
-                        email = request.email,
-                        password = hashedPassword,
-                        country_code=request.country_code,
-                        isd_code=request.isd_code,
-                        address = request.address,
-                        pincode = request.pincode,
-                        gst_id = request.gst_id,
-                        
-                        company_code = companyCode,
-                        license_validity_in_months = request.license_validity_in_months,
-                        
-                        // FIX 1: Accessing the property correctly now that it's in the DTO
-                        total_granted_licenses = request.total_granted_licenses,
-                        total_used_licenses = request.license_status == 2 ? 0 : 1,
+                    var strategy = _db.Database.CreateExecutionStrategy();
+                    var (companyId, createdCompanyCode) = await strategy.ExecuteInTransactionAsync(
+                        async cancellationToken =>
+                        {
+                            // A rolled-back attempt may have left tracked entities with generated IDs.
+                            _db.ChangeTracker.Clear();
 
-                        ask_for_otp = request.ask_for_otp, 
-                        otp_phone_number = request.otp_phone_number,
-                        blacklisted_phone_number = request.blacklisted_phone_number,
-                        remarks = request.remarks,
+                            string companyCode;
+                            do
+                            {
+                                companyCode = Random.Shared.Next(1000, 9999).ToString();
+                            }
+                            while (await _db.tbl_company.AnyAsync(x => x.company_code == companyCode, cancellationToken));
 
-                        created_on = DateTime.UtcNow,
-                        
-                        // FIX 3: Removed ternary '?' check on int. Direct assignment.
-                        status = request.status, 
-                        
-                        token = token,
-                        uid = Guid.NewGuid().ToString()
-                    };
+                            var company = new tbl_company
+                            {
+                                company_name = request.company_name,
+                                contact_person = request.contact_person,
+                                mobile = request.mobile,
+                                email = request.email,
+                                password = hashedPassword,
+                                country_code = request.country_code,
+                                isd_code = request.isd_code,
+                                address = request.address,
+                                pincode = request.pincode,
+                                gst_id = request.gst_id,
 
-                    _db.tbl_company.Add(company);
-                    await _db.SaveChangesAsync();
+                                company_code = companyCode,
+                                license_validity_in_months = request.license_validity_in_months,
 
-                    // E. Create Default Admin User
-                    var user = new tbl_user
-                    {
-                        name = request.contact_person,
-                        mobile = request.mobile,
-                        email = request.email,
-                        password = hashedPassword,
-                        company_id = company.id,
-                        country_code=request.country_code,
-                        isd_code=request.isd_code,
-                        date_created = DateTime.UtcNow,
-                        isactive = 1,
-                        m_user_type_id = 2, // Company Admin
-                        token = token,
-                        uid = Guid.NewGuid().ToString()
-                    };
+                                total_granted_licenses = request.total_granted_licenses,
+                                total_used_licenses = request.license_status == 2 ? 0 : 1,
 
-                    _db.tbl_user.Add(user);
-                    await _db.SaveChangesAsync();
-                    await _thresholdDefaults.EnsureForUserAsync(user.id);
+                                ask_for_otp = request.ask_for_otp,
+                                otp_phone_number = request.otp_phone_number,
+                                blacklisted_phone_number = request.blacklisted_phone_number,
+                                remarks = request.remarks,
 
-                    var adminLicense = new tbl_company_user_license_issued
-                    {
-                        tbl_company_id = company.id,
-                        tbl_user_id = user.id,
-                        license_code = $"LIC-{company.id}-{user.id}-{Guid.NewGuid():N}"[..24].ToUpperInvariant(),
-                        valid_till = DateTime.UtcNow.AddMonths(request.license_validity_in_months),
-                        created_on = DateTime.UtcNow,
-                        status = request.license_status.Value
-                    };
-                    _db.tbl_company_user_license_issued.Add(adminLicense);
-                    await _db.SaveChangesAsync();
-                    await createTransaction.CommitAsync();
+                                created_on = DateTime.UtcNow,
+
+                                status = request.status,
+
+                                token = token,
+                                uid = companyUid
+                            };
+
+                            _db.tbl_company.Add(company);
+                            await _db.SaveChangesAsync(cancellationToken);
+
+                            var user = new tbl_user
+                            {
+                                name = request.contact_person,
+                                mobile = request.mobile,
+                                email = request.email,
+                                password = hashedPassword,
+                                company_id = company.id,
+                                country_code = request.country_code,
+                                isd_code = request.isd_code,
+                                date_created = DateTime.UtcNow,
+                                isactive = 1,
+                                m_user_type_id = 2, // Company Admin
+                                token = token,
+                                uid = Guid.NewGuid().ToString()
+                            };
+
+                            _db.tbl_user.Add(user);
+                            await _db.SaveChangesAsync(cancellationToken);
+                            await _thresholdDefaults.EnsureUserThresholdsAsync(user.id, cancellationToken);
+
+                            var adminLicense = new tbl_company_user_license_issued
+                            {
+                                tbl_company_id = company.id,
+                                tbl_user_id = user.id,
+                                license_code = $"LIC-{company.id}-{user.id}-{Guid.NewGuid():N}"[..24].ToUpperInvariant(),
+                                valid_till = DateTime.UtcNow.AddMonths(request.license_validity_in_months),
+                                created_on = DateTime.UtcNow,
+                                status = request.license_status.Value
+                            };
+                            _db.tbl_company_user_license_issued.Add(adminLicense);
+                            await _db.SaveChangesAsync(cancellationToken);
+                            return (company.id, companyCode);
+                        },
+                        cancellationToken => _db.tbl_company.AnyAsync(x => x.uid == companyUid, cancellationToken),
+                        requestAborted);
 
                     // ============================================================
                     //  MULTI-DATABASE SUPPORT: If TW, save to Secondary DB
@@ -340,7 +346,7 @@ namespace SignalTracker.Controllers
                                         address = request.address,
                                         pincode = request.pincode,
                                         gst_id = request.gst_id,
-                                        company_code = companyCode, // Keep same code
+                                        company_code = createdCompanyCode, // Keep same code
                                         license_validity_in_months = request.license_validity_in_months,
                                         total_granted_licenses = request.total_granted_licenses,
                                         total_used_licenses = request.license_status == 2 ? 0 : 1,
@@ -401,8 +407,8 @@ namespace SignalTracker.Controllers
                     {
                         Status = 1,
                         Message = "Company and Default User created successfully",
-                        CompanyId = company.id,
-                        CompanyCode = companyCode
+                        CompanyId = companyId,
+                        CompanyCode = createdCompanyCode
                     });
                 }
                 // ============================================================
