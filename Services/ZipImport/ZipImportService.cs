@@ -554,7 +554,7 @@ namespace SignalTracker.Services.ZipImport
                 mci = GetField(csv, map, "CI", "mci", "CI  (5G - Nci 4G - Ci 3G - BasestationId 2G - Cid)", "CI (5G - Nci 4G - Ci 3G - BasestationId 2G - Cid)"),
                 pci = GetField(csv, map, "PCI", "NR-PCI / PCI / PSC"),
                 rssi = ParseFloat(GetField(csv, map, "RSSI", "RSSI  (2G-RxLEV)", "rssi")),
-                rsrp = ParseFloat(GetField(csv, map, "RSRP", "ssRSRP / RSRP / RSCP")),
+                rsrp = NetworkLogRadioMetrics.ParseRsrp(GetField(csv, map, "RSRP", "ssRSRP / RSRP / RSCP")),
                 // Some devices use 2147483647 as an invalid/unavailable RSRQ
                 // sentinel. Do not write that value to the database.
                 rsrq = ParseRsrq(GetField(csv, map, "RSRQ", "ssRSRQ / RSRQ / EcNo")),

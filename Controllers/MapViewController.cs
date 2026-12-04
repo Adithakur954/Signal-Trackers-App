@@ -12984,8 +12984,7 @@ public JsonResult GetPredictionLog(
                         rssi = float.TryParse(item.rssi, NumberStyles.Float, ci, out var rssiVal)
                             ? rssiVal : (float?)null,
 
-                        rsrp = float.TryParse(item.rsrp, NumberStyles.Float, ci, out var rsrpVal)
-                            ? rsrpVal : (float?)null,
+                        rsrp = NetworkLogRadioMetrics.ParseRsrp(item.rsrp, NumberStyles.Float),
 
                         rsrq = float.TryParse(item.rsrq, NumberStyles.Float, ci, out var rsrqVal)
                             ? rsrqVal : (float?)null,

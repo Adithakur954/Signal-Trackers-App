@@ -1532,12 +1532,7 @@ public IActionResult UploadSitePrediction(
                     && !string.IsNullOrWhiteSpace(row.RSCP)
                         ? row.RSCP
                         : row.RSRP;
-                entity.rsrp = ValidParseFloat(rsrpSource, out valid);
-                if (!valid && !string.IsNullOrWhiteSpace(rsrpSource))
-                {
-                    errorList.Add($"Row {rowIndex} ({rsrpSource}): Invalid RSRP");
-                    continue;
-                }
+                entity.rsrp = NetworkLogRadioMetrics.ParseRsrp(rsrpSource);
 
                 entity.rsrq = ValidParseFloat(row.RSRQ, out valid);
                 if (!valid && !string.IsNullOrWhiteSpace(row.RSRQ))

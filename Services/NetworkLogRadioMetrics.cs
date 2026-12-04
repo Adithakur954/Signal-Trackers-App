@@ -108,6 +108,15 @@ public static class NetworkLogRadioMetrics
 
     public static float? ParseCqi(string? value) => Parse(Kind.Cqi, value) is double number ? (float)number : null;
 
+    public static float? ParseRsrp(string? value, NumberStyles styles = NumberStyles.Any)
+    {
+        // Both network tables store RSRP as FLOAT(5,2). Modem no-reading values exceed this range.
+        return double.TryParse(value, styles, CultureInfo.InvariantCulture, out var number)
+            && number is >= -999.99 and <= 999.99
+            ? (float)number
+            : null;
+    }
+
     private static object? Resolve(Metric metric, IReadOnlyDictionary<string, string?> fields)
     {
         foreach (var name in metric.Names)
