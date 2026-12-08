@@ -1042,7 +1042,10 @@ public IActionResult UploadSitePrediction(
 
 
                     if (fileType == 1 && IsValidSheet)
+                    {
+                        DriveSessionListCache.InvalidateAsync(_redis).GetAwaiter().GetResult();
                         InvalidateNetworkLogCachesBestEffort();
+                    }
 
                     if (IsValidSheet && imageList.Count > 0)
                     {
