@@ -696,7 +696,7 @@ public L3EventController(
             if (projectId is > 0)
             {
                 await RecalculateProjectL3EventFlagsAsync(projectId!.Value, cancellationToken);
-                await InvalidateProjectListCachesAsync();
+                await ProjectListCache.InvalidateAsync(_redis);
             }
 
             return Ok(new
@@ -925,7 +925,7 @@ public L3EventController(
                         }
 
                         await tx.CommitAsync(cancellationToken);
-                        await InvalidateProjectListCachesAsync();
+                        await ProjectListCache.InvalidateAsync(_redis);
 
                         return Ok(new
                         {
@@ -1105,7 +1105,7 @@ public L3EventController(
                         await RecalculateProjectL3EventFlagsAsync(nextProjectId.Value, cancellationToken);
 
                     await tx.CommitAsync(cancellationToken);
-                    await InvalidateProjectListCachesAsync();
+                    await ProjectListCache.InvalidateAsync(_redis);
 
                     return Ok(new
                     {
@@ -1257,7 +1257,7 @@ public L3EventController(
                     }
 
                     await tx.CommitAsync(cancellationToken);
-                    await InvalidateProjectListCachesAsync();
+                    await ProjectListCache.InvalidateAsync(_redis);
                     return Ok(new
                     {
                         status = 1,
@@ -2021,21 +2021,6 @@ public L3EventController(
             return 0;
         }
 
-        private async Task InvalidateProjectListCachesAsync()
-        {
-            if (_redis?.IsConnected != true)
-                return;
-
-            try
-            {
-                await _redis.DeleteByPatternAsync("mapview:*:projects:*");
-            }
-            catch
-            {
-                // Best effort only.
-            }
-        }
-
         private Task UpdateUploadHistoryOriginalFileNameAsync(int uploadId, string fileName, CancellationToken cancellationToken)
         {
             return ExecuteNonQueryAsync(
@@ -2294,7 +2279,7 @@ public L3EventController(
                 await UpdateSessionL3EventFlagsAsync(sessionId.Value, l3Rows > 0, eventRows > 0, cancellationToken);
 
             await CreateMapViewController().PersistDiagnosticCallSummaryAsync(sessionId.GetValueOrDefault(), existingHistoryId, uploadId, cancellationToken);
-            await InvalidateProjectListCachesAsync();
+            await ProjectListCache.InvalidateAsync(_redis);
         }
 
         private async Task<int?> ResolveSessionIdForUploadAsync(int uploadId, CancellationToken cancellationToken)

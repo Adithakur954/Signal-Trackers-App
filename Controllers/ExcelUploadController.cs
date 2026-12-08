@@ -991,6 +991,7 @@ namespace SignalTracker.Controllers
 
                     db.tbl_project.Add(objProject);
                     await db.SaveChangesAsync(ct);
+                    await ProjectListCache.InvalidateAsync(_redis);
                     projectId = objProject.id;
                 }
 
@@ -1184,6 +1185,7 @@ namespace SignalTracker.Controllers
 
                     db.tbl_project.Add(objProject);
                     db.SaveChanges();
+                    await ProjectListCache.InvalidateAsync(_redis);
                     projectId = objProject.id;
                 }
 
