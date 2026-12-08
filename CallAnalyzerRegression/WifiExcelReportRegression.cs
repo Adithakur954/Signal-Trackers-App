@@ -48,7 +48,7 @@ UL_THPT,UL,RANGE,1,1000,,#FF006400,Good
     {
         if (!condition) throw new InvalidOperationException("Wi-Fi Excel: " + message);
     }
-    private static MemoryStream Fixture(bool wifi, bool renamed = false, bool missingPlot = false)
+    private static MemoryStream Fixture(bool wifi, bool renamed = false, bool missingPlot = false, bool unknownBand = false)
     {
         var stream = new MemoryStream();
         using (var zip = new ZipArchive(stream, ZipArchiveMode.Create, true))
@@ -56,7 +56,8 @@ UL_THPT,UL,RANGE,1,1000,,#FF006400,Good
             void Text(string name, string text) { using var writer = new StreamWriter(zip.CreateEntry("nested/" + name).Open()); writer.Write(text); }
             Text("session_params.txt", "capture_type=" + (wifi ? "WIFI" : "CELLULAR"));
             Text("ColorSettings_999.csv", Settings);
-            if (wifi && !missingPlot) Text(renamed ? "image_plot.csv" : "WiFi_plot.csv", WifiCsv);
+            if (wifi && !missingPlot) Text(renamed ? "image_plot.csv" : "WiFi_plot.csv", WifiCsv + (unknownBand
+                ? "\n2026-10-30 14:00:03,,,40,40,-60,10,40,@,1,1,Test AP,aa:bb:cc:dd:ee:03\n" : ""));
             if (!wifi || missingPlot)
                 Text("image_plot.csv", "timestamp,x,y,RSRP,RSRQ,SINR,DL THPT,UL THPT,EARFCN,Band,PCI\n2026-10-30 14:00:00,10,10,-80@#006400,-12@#006400,15@#006400,5@#006400,3@#006400,1300,B3,10");
             // A Wi-Fi archive can also contain cellular diagnostics; they must not win detection.
@@ -122,9 +123,13 @@ UL_THPT,UL,RANGE,1,1000,,#FF006400,Good
         var otherSession = Activator.CreateInstance(rowType)!;
         rowType.GetProperty("SessionId")!.SetValue(otherSession, 2);
         savedRows.Add(otherSession);
+        var unknownWifi = Activator.CreateInstance(rowType)!;
+        rowType.GetProperty("IsWifi")!.SetValue(unknownWifi, true);
+        rowType.GetProperty("SessionId")!.SetValue(unknownWifi, 3);
+        savedRows.Add(unknownWifi);
         var selectedRows = (IList)Call("SelectReportCaptureRows", savedRows);
-        Check(selectedRows.Count == 2 && selectedRows.Contains(otherSession), "Wi-Fi sessions exclude companion cellular diagnostics but retain other cellular sessions.");
-        using (var wifi = Fixture(true)) using (var cellular = Fixture(false))
+        Check(selectedRows.Count == 2 && selectedRows.Contains(otherSession), "Wi-Fi sessions exclude unknown bands and companion cellular diagnostics but retain other cellular sessions.");
+        using (var wifi = Fixture(true, unknownBand: true)) using (var cellular = Fixture(false))
         {
             await Generate(new[] { ("wifi.zip", (Stream)wifi) }, "wifi", "separate", true);
             await Generate(new[] { ("cellular.zip", (Stream)cellular) }, "cellular", "separate", true);
@@ -145,7 +150,7 @@ UL_THPT,UL,RANGE,1,1000,,#FF006400,Good
         context.Request.ContentType = "multipart/form-data; boundary=regression";
         context.Request.Form = new FormCollection(new Dictionary<string, StringValues>
             { ["ReportMode"] = mode, ["EarfcnWise"] = earfcnWise.ToString(), ["FilterByImageName"] = "false" });
-        var controller = new ExcelReportController(null!, null!) { ControllerContext = new ControllerContext { HttpContext = context } };
+        var controller = new ExcelReportController(null!, null!, null!, null!, null!, null!) { ControllerContext = new ControllerContext { HttpContext = context } };
         var request = new ZipReportUploadRequest { LogZips = uploads.Select(u => (IFormFile)new FormFile(u.Data, 0, u.Data.Length, "LogZips", u.Name)).ToList() };
         var response = await controller.GenerateFromZip(request);
         Check(response is FileContentResult, "GenerateFromZip returns an XLSX: " + name);
@@ -154,6 +159,7 @@ UL_THPT,UL,RANGE,1,1000,,#FF006400,Good
         var texts = string.Join("\n", zip.Entries.Where(e => e.FullName.StartsWith("xl/worksheets/") && e.Name.EndsWith(".xml"))
             .Select(e => { using var stream = e.Open(); return XDocument.Load(stream).ToString(); }));
         var imageCount = zip.Entries.Count(e => e.FullName.StartsWith("xl/media/"));
+        Check(!texts.Contains("Wi-Fi (Unknown Band)", StringComparison.OrdinalIgnoreCase), "Unknown Wi-Fi bands are excluded from the report: " + name);
         Check(imageCount >= 6, "All six map metrics render: " + name);
         if (name == "cellular") Check(texts.Contains("RSRP Plot") && !texts.Contains("WIFI_RSSI Plot"), "Cellular output keeps original metrics.");
         else Check(texts.Contains("WIFI_RSSI Plot") && texts.Contains("LINK_SPEED Plot") && texts.Contains("CHANNEL Plot"), "Wi-Fi plots render automatically.");

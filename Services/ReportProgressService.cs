@@ -13,6 +13,7 @@ namespace SignalTracker.Services
         public string? Error { get; set; }
         public string? FileName { get; set; }
         public string? DownloadPath { get; set; }
+        public string? ExternalDownloadUrl { get; set; }
         public byte[]? FileBytes { get; set; }
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
         public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
@@ -76,7 +77,8 @@ namespace SignalTracker.Services
                 });
         }
 
-        public static void Complete(string jobId, string fileName, string? downloadPath = null, byte[]? bytes = null)
+        public static void Complete(string jobId, string fileName, string? downloadPath = null, byte[]? bytes = null,
+            string? externalDownloadUrl = null)
         {
             if (string.IsNullOrWhiteSpace(jobId)) return;
 
@@ -89,6 +91,7 @@ namespace SignalTracker.Services
                     Status = 1,
                     FileName = fileName,
                     DownloadPath = downloadPath,
+                    ExternalDownloadUrl = externalDownloadUrl,
                     FileBytes = bytes,
                     CreatedAt = DateTime.UtcNow,
                     UpdatedAt = DateTime.UtcNow,
@@ -101,6 +104,7 @@ namespace SignalTracker.Services
                     existing.Status = 1;
                     existing.FileName = fileName;
                     if (!string.IsNullOrWhiteSpace(downloadPath)) existing.DownloadPath = downloadPath;
+                    existing.ExternalDownloadUrl = externalDownloadUrl;
                     if (bytes != null) existing.FileBytes = bytes;
                     existing.UpdatedAt = DateTime.UtcNow;
                     existing.CompletedAt = DateTime.UtcNow;
