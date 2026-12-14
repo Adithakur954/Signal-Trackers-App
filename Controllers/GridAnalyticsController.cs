@@ -1490,6 +1490,15 @@ namespace SignalTracker.Controllers
                 var optimizedInternalScenarioExpr = hasOptimizedPublicScenarioId
                     ? "scenario_id"
                     : "NULL";
+                // Name/status come from the scenario row that actually produced these
+                // results (results.scenario_id = lte_optimization_scenarios.id). Joining
+                // on the public number instead also picked up other runs that were given
+                // the same number - e.g. a failed run with no results - and MAX(status)
+                // then reported "failed" ('failed' > 'done') for a scenario that finished.
+                // Older tables without public_scenario_id keep the number join.
+                var scenarioMetaJoin = hasOptimizedPublicScenarioId
+                    ? "meta.id = opt.internal_scenario_id"
+                    : "meta.scenario_id = opt.public_scenario_id";
 
                 await using var cmd = conn.CreateCommand();
                 cmd.CommandText = $@"
@@ -1518,7 +1527,7 @@ namespace SignalTracker.Controllers
                     ) opt
                     LEFT JOIN lte_optimization_scenarios meta
                       ON meta.project_id = @pid
-                     AND meta.scenario_id = opt.public_scenario_id
+                     AND {scenarioMetaJoin}
                     GROUP BY opt.public_scenario_id
                     ORDER BY opt.public_scenario_id ASC;";
                 AddParam(cmd, "@pid", projectId);

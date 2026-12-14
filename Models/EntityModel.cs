@@ -92,6 +92,15 @@ public class AddSitePredictionModel
     [JsonPropertyName("projectId")]
     public int ProjectId { get; set; }
 
+    // Where the new site is saved: "baseline" (default, site_prediction),
+    // "scenario" (an existing site scenario, see Scenario) or "new_scenario"
+    // (the lowest free scenario slot 1..6; the response returns its number).
+    [JsonPropertyName("saveTarget")]
+    public string? SaveTarget { get; set; }
+
+    [JsonPropertyName("scenario")]
+    public int? Scenario { get; set; }
+
     [JsonPropertyName("site")]
     public string? Site { get; set; }
 

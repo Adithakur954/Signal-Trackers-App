@@ -2825,6 +2825,12 @@ namespace SignalTracker.Services
 
             await using var transaction = await conn.BeginTransactionAsync(cancellationToken);
             await EnsureLteOptimizationScenarioNotesColumnAsync(conn, transaction, cancellationToken);
+            await ReleaseUnusableLteOptimizationScenariosAsync(
+                conn,
+                transaction,
+                request.ProjectId,
+                cancellationToken
+            );
             await PruneOldestLteOptimizationScenariosIfNeededAsync(
                 conn,
                 transaction,
@@ -2847,6 +2853,11 @@ namespace SignalTracker.Services
                     $"No available public scenario slot for project_id={request.ProjectId}. Scenario pruning did not free a 1..6 slot."
                 );
             }
+
+            // Grid analytics are stored per public scenario number. A reused number
+            // still has the grids of the run that held it before, and the map would
+            // show those for this new run. Drop them; the map recomputes on open.
+            await DeleteStoredScenarioGridsAsync(conn, transaction, request.ProjectId, scenarioId, cancellationToken);
 
             await using var command = conn.CreateCommand();
             command.Transaction = transaction;
@@ -2909,6 +2920,107 @@ namespace SignalTracker.Services
             alter.Transaction = transaction;
             alter.CommandText = "ALTER TABLE lte_optimization_scenarios ADD COLUMN notes LONGTEXT NULL;";
             await alter.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        // A scenario row is created (and its public number 1..6 reserved) before the
+        // optimisation runs. Runs that failed, or were abandoned mid-way (app closed,
+        // backend killed), never produce usable results but kept their number forever:
+        // the dropdown then had gaps and the slot pruning below deleted finished
+        // scenarios while the dead ones stayed. Free those slots first so the next run
+        // reuses the lowest free number.
+        // Abandoned = still "created"/"running" with no result rows and untouched for
+        // 6 hours; a run that is genuinely in progress is never older than that.
+        // created_at/updated_at are DB defaults, so NOW() is on the same clock.
+        private static async Task ReleaseUnusableLteOptimizationScenariosAsync(
+            DbConnection conn,
+            DbTransaction transaction,
+            long projectId,
+            CancellationToken cancellationToken
+        )
+        {
+            var rowIds = new List<long>();
+            await using (var select = conn.CreateCommand())
+            {
+                select.Transaction = transaction;
+                select.CommandText = @"
+                    SELECT s.id
+                    FROM lte_optimization_scenarios s
+                    WHERE s.project_id = @pid
+                      AND (
+                            LOWER(COALESCE(s.status, '')) IN ('failed', 'error', 'cancelled', 'canceled')
+                         OR (
+                                LOWER(COALESCE(s.status, '')) IN ('created', 'running', 'queued', '')
+                            AND COALESCE(s.updated_at, s.created_at, '1970-01-01') < NOW() - INTERVAL 6 HOUR
+                            AND NOT EXISTS (
+                                    SELECT 1 FROM lte_prediction_optimised_results r
+                                    WHERE r.scenario_id = s.id
+                                )
+                            )
+                      );";
+                PythonBridgeDbTool.AddParam(select, "@pid", projectId);
+                await using var reader = await select.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    if (!reader.IsDBNull(0))
+                    {
+                        rowIds.Add(Convert.ToInt64(reader.GetValue(0)));
+                    }
+                }
+            }
+
+            foreach (var rowId in rowIds)
+            {
+                await using (var deleteResults = conn.CreateCommand())
+                {
+                    deleteResults.Transaction = transaction;
+                    deleteResults.CommandText = @"
+                        DELETE FROM lte_prediction_optimised_results
+                        WHERE scenario_id = @scenario_row_id;";
+                    PythonBridgeDbTool.AddParam(deleteResults, "@scenario_row_id", rowId);
+                    await deleteResults.ExecuteNonQueryAsync(cancellationToken);
+                }
+
+                await using (var deleteScenario = conn.CreateCommand())
+                {
+                    deleteScenario.Transaction = transaction;
+                    deleteScenario.CommandText = @"
+                        DELETE FROM lte_optimization_scenarios
+                        WHERE id = @scenario_row_id;";
+                    PythonBridgeDbTool.AddParam(deleteScenario, "@scenario_row_id", rowId);
+                    await deleteScenario.ExecuteNonQueryAsync(cancellationToken);
+                }
+            }
+        }
+
+        private static async Task DeleteStoredScenarioGridsAsync(
+            DbConnection conn,
+            DbTransaction transaction,
+            long projectId,
+            int publicScenarioId,
+            CancellationToken cancellationToken
+        )
+        {
+            await using (var check = conn.CreateCommand())
+            {
+                check.Transaction = transaction;
+                check.CommandText = @"
+                    SELECT COUNT(*) FROM information_schema.columns
+                    WHERE table_schema = DATABASE()
+                      AND table_name = 'grid_analytics_results'
+                      AND column_name = 'public_scenario_id';";
+                var exists = Convert.ToInt32(await check.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) > 0;
+                if (!exists) return;
+            }
+
+            await using var delete = conn.CreateCommand();
+            delete.Transaction = transaction;
+            delete.CommandText = @"
+                DELETE FROM grid_analytics_results
+                WHERE project_id = @pid
+                  AND COALESCE(public_scenario_id, scenario_id) = @sid;";
+            PythonBridgeDbTool.AddParam(delete, "@pid", projectId);
+            PythonBridgeDbTool.AddParam(delete, "@sid", publicScenarioId);
+            await delete.ExecuteNonQueryAsync(cancellationToken);
         }
 
         private static async Task<int> GetNextAvailableLteOptimizationScenarioIdAsync(
