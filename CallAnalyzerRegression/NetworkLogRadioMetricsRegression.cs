@@ -86,6 +86,22 @@ internal static class NetworkLogRadioMetricsRegression
 
     private static void UnitChecks()
     {
+        Check(NetworkLogRadioMetrics.ParseRsrp("-103.75") == -103.75f, "Measured RSRP retains its value.");
+        Check(NetworkLogRadioMetrics.ParseRsrp("2147483647") == null
+            && NetworkLogRadioMetrics.ParseRsrp("-2147483648") == null
+            && NetworkLogRadioMetrics.ParseRsrp("1000") == null, "Unavailable and out-of-range RSRP are null.");
+        Check(NetworkLogRadioMetrics.ParseRsrp("2147483647", NumberStyles.Float) == null
+            && NetworkLogRadioMetrics.ParseRsrp("-103.75", NumberStyles.Float) == -103.75f,
+            "Mobile RSRP input uses the same range validation.");
+
+        using (var unavailableRsrp = Reader(new StringReader("ssRSRP / RSRP / RSCP\n2147483647\n")))
+        {
+            Check(unavailableRsrp.Read() && unavailableRsrp.ReadHeader() && unavailableRsrp.Read(), "RSRP fixture row loads.");
+            var rsrpMap = (Dictionary<string, int>)ZipMap.Invoke(null, [unavailableRsrp.HeaderRecord!])!;
+            var sample = (tbl_network_log)ZipBuild.Invoke(null, [unavailableRsrp, rsrpMap, 17, 23, DateTime.UtcNow, 0f, 0f])!;
+            Check(sample.rsrp == null, "ZIP importer keeps rows with unavailable RSRP.");
+        }
+
         const string fixture = "Timestamp,CQI,UL CQI,NR DL CQI,NR UL CQI,DL MCS,UL MCS,NR DL MCS,NR UL MCS,DL BLER,UL BLER,NR DL BLER (%),NR UL BLER (%),NR DL BLER init (%),PUSCH Tx (dBm),PUCCH Tx (dBm),RI,UL Layers,LTE DL Rank,NR DL Rank,NR UL Layers,DL Modulation,UL Modulation,NR DL Modulation,NR UL Modulation,TA\n2026-12-01 22:27:44,0,12,13,14,0,9,20,21,0,0.25,1.6,2.5,3.0,-4 dBm,0,1,2,1,4,2,QAM 16,QPSK,QAM 64,256QAM,7\n";
         using var csv = Reader(new StringReader(fixture));
         Check(csv.Read() && csv.ReadHeader() && csv.Read(), "Fixture row loads.");

@@ -34,7 +34,12 @@ internal static class SessionsPaginationRegression
         }
         Task<bool> Store(object?[] args)
         {
-            scenario.Cache[(RedisKey)args[0]!] = (RedisValue)args[1]!;
+            var key = (RedisKey)args[0]!;
+            var value = (RedisValue)args[1]!;
+            if (args.Contains(When.NotExists))
+                return Task.FromResult(scenario.Cache.TryAdd(key, value));
+
+            scenario.Cache[key] = value;
             return Task.FromResult(true);
         }
         var mux = Proxy<IConnectionMultiplexer>((method, _) => method.Name switch
@@ -47,7 +52,7 @@ internal static class SessionsPaginationRegression
         using var memory = new MemoryCache(new MemoryCacheOptions());
 
         async Task<JsonElement> Fetch(int page, int size = 100, int company = 45, string schema = "SessionsRegression",
-            bool includeTotalCount = true, bool invalidate = false)
+            bool includeTotalCount = true, bool invalidate = false, bool driveFilter = false)
         {
             using var connection = new TestConnection(scenario, schema);
             var options = new DbContextOptionsBuilder<ApplicationDbContext>()
@@ -69,7 +74,9 @@ internal static class SessionsPaginationRegression
             if (invalidate)
                 await (Task)typeof(AdminController).GetMethod("InvalidateCalculatedCachesAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
                     .Invoke(controller, null)!;
-            var result = await controller.GetSessions(company_id: company, page: page, pageSize: size, includeTotalCount: includeTotalCount);
+            var result = await controller.GetSessions(company_id: company, page: page, pageSize: size,
+                includeTotalCount: includeTotalCount, sessionType: driveFilter ? "Drive" : null,
+                fromDate: driveFilter ? "2026-12-08" : null, toDate: driveFilter ? "2026-12-08" : null);
             Check(result is OkObjectResult, "GetSessions failed: " + JsonSerializer.Serialize((result as ObjectResult)?.Value));
             return JsonSerializer.SerializeToElement(((OkObjectResult)result).Value);
         }
@@ -85,7 +92,7 @@ internal static class SessionsPaginationRegression
         var cached = await Fetch(2);
         Check(cached.GetProperty("Source").GetString() == "REDIS" && scenario.PageReads == 2, "Page cache was not used");
         Check(cached.GetProperty("Data")[0].GetProperty("notes").GetString() == "hello", "Cached note cleanup changed");
-        var pageKey = scenario.Cache.Keys.Single(key => key.ToString().EndsWith(":page:2:size:100", StringComparison.Ordinal));
+        var pageKey = scenario.Cache.Keys.Single(key => key.ToString().Contains(":page:2:size:100:version:", StringComparison.Ordinal));
         scenario.Cache.TryRemove(pageKey, out _);
         var invalidatedPage = await Fetch(2);
         Check(invalidatedPage.GetProperty("Source").GetString() == "DATABASE" && scenario.PageReads == 3,
@@ -106,7 +113,7 @@ internal static class SessionsPaginationRegression
         await Task.WhenAll(Enumerable.Range(1, 6).Select(page => Fetch(page, size: 10, company: 47)));
         Check(scenario.IndexBuilds == builds + 1, "Concurrent requests rebuilt the same matching index");
 
-        var indexKey = scenario.Cache.Keys.First(key => key.ToString().EndsWith(":index", StringComparison.Ordinal));
+        var indexKey = scenario.Cache.Keys.First(key => key.ToString().Contains(":index:version:", StringComparison.Ordinal));
         var expired = await redis.GetObjectAsync<AdminController.SessionsIndexCache>(indexKey.ToString());
         expired!.ExpiresAtUtc = DateTime.UtcNow.AddSeconds(-1);
         await redis.SetObjectAsync(indexKey.ToString(), expired);
@@ -147,6 +154,17 @@ internal static class SessionsPaginationRegression
         Check(scenario.IndexBuilds == builds + 1, "Mutation did not invalidate memory caches while Redis was unavailable");
 
         scenario.Connected = true;
+        var beforeUpload = await Fetch(1, company: 52, driveFilter: true);
+        Check(beforeUpload.GetProperty("Data")[0].GetProperty("id").GetInt32() == 250,
+            "Test should start with a cached Drive page before the upload");
+        scenario.UploadedSessionId = 251;
+        var cacheType = typeof(AdminController).Assembly.GetType("SignalTracker.Services.DriveSessionListCache", throwOnError: true)!;
+        await (Task)cacheType.GetMethod("InvalidateAsync")!.Invoke(null, [redis])!;
+        var afterUpload = await Fetch(1, company: 52, driveFilter: true);
+        Check(afterUpload.GetProperty("Data")[0].GetProperty("id").GetInt32() == 251
+            && afterUpload.GetProperty("Source").GetString() == "DATABASE",
+            "Committed upload should be on the next Drive response, even when the earlier page was cached");
+
         await Fetch(1, company: 51);
         builds = scenario.IndexBuilds;
         scenario.StallRedis = true;
@@ -187,6 +205,7 @@ internal static class SessionsPaginationRegression
         public bool Connected = true;
         public bool StallRedis;
         public int RedisReads;
+        public int UploadedSessionId;
         public TaskCompletionSource<RedisValue> PendingRead { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
@@ -233,6 +252,18 @@ internal static class SessionsPaginationRegression
         {
             Check(CommandText.Contains("nl.session_id = s.id") && CommandText.Contains("mRegistered=YES"),
                 "Valid network-log filter was omitted");
+            var driveFilter = DbParameterCollection.Contains("@sessionType");
+            if (driveFilter)
+            {
+                const string uploaded = "(s.type = 'network' AND NULLIF(TRIM(s.tbl_upload_id), '') IS NOT NULL)";
+                Check(CommandText.Contains($"(s.type LIKE @sessionType OR {uploaded})")
+                    && CommandText.Contains($"({uploaded} AND s.uploaded_on >= @fromDate AND s.uploaded_on < @toDateExclusive)")
+                    && CommandText.Contains("(s.start_time >= @fromDate AND s.start_time < @toDateExclusive)")
+                    && CommandText.Contains($"AND ({uploaded} OR ("),
+                    "Drive list must include uploaded sessions by upload date and keep its original recording-date filter");
+                Check(Convert.ToDateTime(DbParameterCollection["@toDateExclusive"].Value) == new DateTime(2026, 12, 9),
+                    "Upload-day filter must be inclusive through the end of the selected day");
+            }
             var table = new DataTable();
             if (CommandText.TrimStart().StartsWith("SELECT s.id", StringComparison.Ordinal))
             {
@@ -244,6 +275,8 @@ internal static class SessionsPaginationRegression
                 if (!emptyScope)
                 {
                     IEnumerable<int> ids = Enumerable.Range(1, 250).Reverse();
+                    if (driveFilter && scenario.UploadedSessionId > 0)
+                        ids = ids.Prepend(scenario.UploadedSessionId);
                     if (DbParameterCollection.Contains("@fetchCount"))
                         ids = ids.Skip(Convert.ToInt32(DbParameterCollection["@pageOffset"].Value))
                             .Take(Convert.ToInt32(DbParameterCollection["@fetchCount"].Value));

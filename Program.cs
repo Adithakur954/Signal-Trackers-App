@@ -298,6 +298,7 @@ internal class Program
         builder.Services.AddScoped<IUserDeletionService, UserDeletionService>();
         builder.Services.AddHttpClient<ISmsService, SmsService>();
         builder.Services.Configure<RfLogIntegrationOptions>(builder.Configuration.GetSection(RfLogIntegrationOptions.Section));
+        builder.Services.AddScoped<ExcelReportDeliveryService>();
         builder.Services.AddSingleton<IRfLogStorage, RfLogS3Storage>();
         builder.Services.AddScoped<IRfLogUploadStore, RfLogUploadStore>();
         builder.Services.AddScoped<RfLogIntegrationService>();

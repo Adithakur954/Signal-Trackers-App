@@ -3,6 +3,7 @@ using System.Globalization;
 using System.IO.Compression;
 using System.Data.Common;
 using System.Net.Http;
+using System.Net.Mail;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
@@ -16,6 +17,7 @@ using SkiaSharp;
 using SignalTracker.Models;
 using SignalTracker.Services;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace SignalTracker.Controllers
 {
@@ -93,11 +95,21 @@ namespace SignalTracker.Controllers
 
         private readonly ApplicationDbContext _db;
         private readonly IHttpClientFactory _httpClientFactory;
+        private readonly UserScopeService _userScope;
+        private readonly ExcelReportDeliveryService _reportDelivery;
+        private readonly ILogger<ExcelReportController> _logger;
+        private readonly IServiceScopeFactory _scopeFactory;
 
-        public ExcelReportController(ApplicationDbContext db, IHttpClientFactory httpClientFactory)
+        public ExcelReportController(ApplicationDbContext db, IHttpClientFactory httpClientFactory,
+            UserScopeService userScope, ExcelReportDeliveryService reportDelivery,
+            ILogger<ExcelReportController> logger, IServiceScopeFactory scopeFactory)
         {
             _db = db;
             _httpClientFactory = httpClientFactory;
+            _userScope = userScope;
+            _reportDelivery = reportDelivery;
+            _logger = logger;
+            _scopeFactory = scopeFactory;
         }
 
 
@@ -174,6 +186,19 @@ namespace SignalTracker.Controllers
             return Guid.NewGuid().ToString("N");
         }
 
+        private static bool IsValidEmailAddress(string email)
+        {
+            try
+            {
+                var parsed = new MailAddress(email);
+                return string.Equals(parsed.Address, email, StringComparison.OrdinalIgnoreCase);
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
+        }
+
         [HttpGet("Progress/{jobId?}")]
         [AllowAnonymous]
         public IActionResult GetProgress([FromRoute] string? jobId, [FromQuery] string? queryJobId)
@@ -199,7 +224,10 @@ namespace SignalTracker.Controllers
                 IsProcessing = item.IsProcessing,
                 Error = item.Error,
                 FileName = item.FileName,
-                DownloadUrl = item.IsCompleted ? $"/api/ExcelReport/Download/{item.JobId}" : null,
+                DownloadUrl = item.IsCompleted
+                    ? item.ExternalDownloadUrl ?? (item.FileBytes != null || !string.IsNullOrWhiteSpace(item.DownloadPath)
+                        ? $"/api/ExcelReport/Download/{item.JobId}" : null)
+                    : null,
                 CreatedAt = item.CreatedAt,
                 UpdatedAt = item.UpdatedAt
             });
@@ -244,7 +272,10 @@ namespace SignalTracker.Controllers
                             IsProcessing = item.IsProcessing,
                             Error = item.Error,
                             FileName = item.FileName,
-                            DownloadUrl = item.IsCompleted ? $"/api/ExcelReport/Download/{item.JobId}" : null
+                            DownloadUrl = item.IsCompleted
+                                ? item.ExternalDownloadUrl ?? (item.FileBytes != null || !string.IsNullOrWhiteSpace(item.DownloadPath)
+                                    ? $"/api/ExcelReport/Download/{item.JobId}" : null)
+                                : null
                         });
 
                         await Response.WriteAsync($"data: {payload}\n\n", ct);
@@ -291,28 +322,336 @@ namespace SignalTracker.Controllers
 
         [HttpPost("Generate")]
         [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting("Report")]
-        public async Task<IActionResult> Generate([FromBody] WalkTestExcelReportRequest request)
+        public Task<IActionResult> Generate([FromBody] WalkTestExcelReportRequest request) => GenerateCore(request, isAppRequest: false);
+
+        [HttpPost("GenerateForApp")]
+        [AllowAnonymous]
+        [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting("Report")]
+        public Task<IActionResult> GenerateForApp([FromBody] WalkTestExcelReportRequest request)
+        {
+            if (request == null || string.IsNullOrWhiteSpace(request.CompanyCode)
+                || request.SessionId.GetValueOrDefault() <= 0)
+                return Task.FromResult<IActionResult>(BadRequest(new { message = "CompanyCode and SessionId are required." }));
+
+            var requestedEmails = (request.EmailIds ?? new List<string>())
+                .Concat(request.EmailIdsSnake ?? new List<string>())
+                .Concat(new[] { request.EmailId, request.EmailIdSnake }.OfType<string>())
+                .Where(value => !string.IsNullOrWhiteSpace(value))
+                .Select(value => value!.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (requestedEmails.Count is < 1 or > 20)
+                return Task.FromResult<IActionResult>(BadRequest(new { message = "Provide between 1 and 20 recipient email IDs." }));
+            if (requestedEmails.Any(email => !IsValidEmailAddress(email)))
+                return Task.FromResult<IActionResult>(BadRequest(new { message = "Every recipient must be a valid email address." }));
+
+            request.EmailReport = true;
+            request.FilterByImageName = true;
+            request.ImageFilter = null;
+            request.JobId = Guid.NewGuid().ToString("N");
+            request.SessionIds = new List<long> { request.SessionId!.Value };
+            request.EmailIds = requestedEmails;
+            var region = string.IsNullOrWhiteSpace(request.Region) ? "IN" : request.Region.Trim().ToUpperInvariant();
+            if (region is not ("IN" or "TW"))
+                return Task.FromResult<IActionResult>(BadRequest(new { message = "Region must be IN or TW." }));
+            request.Region = region;
+
+            var jobId = request.JobId;
+            Response.Headers["X-Job-Id"] = jobId;
+            ReportProgressTracker.Update(jobId, 1, "Report job accepted.", 2);
+            _ = Task.Run(() => RunAppZipReportJobAsync(request, jobId, region));
+            return Task.FromResult<IActionResult>(Accepted(new
+            {
+                jobId,
+                status = "queued",
+                progressUrl = $"/api/ExcelReport/Progress/{jobId}",
+                progressStreamUrl = $"/api/ExcelReport/ProgressStream/{jobId}"
+            }));
+        }
+
+        private async Task RunAppZipReportJobAsync(WalkTestExcelReportRequest request, string jobId, string region)
+        {
+            try
+            {
+                using var scope = _scopeFactory.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                var configuration = scope.ServiceProvider.GetRequiredService<IConfiguration>();
+                var backgroundContext = new DefaultHttpContext
+                {
+                    RequestServices = scope.ServiceProvider
+                };
+                backgroundContext.Request.Path = "/api/ExcelReport/GenerateFromZip";
+                backgroundContext.Items["DeferReportCompletion"] = true;
+                backgroundContext.Request.QueryString = new QueryString($"?region={Uri.EscapeDataString(region)}");
+                backgroundContext.User = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity());
+                scope.ServiceProvider.GetRequiredService<IHttpContextAccessor>().HttpContext = backgroundContext;
+
+                ReportProgressTracker.Update(jobId, 5, "Resolving company and session...", 2);
+                var companyId = await db.tbl_company.AsNoTracking()
+                    .Where(x => x.company_code == request.CompanyCode!.Trim())
+                    .Select(x => x.id)
+                    .FirstOrDefaultAsync();
+                if (companyId <= 0)
+                {
+                    ReportProgressTracker.Fail(jobId, "Company not found.");
+                    return;
+                }
+
+                var sessionInfo = await (
+                    from session in db.tbl_session.AsNoTracking()
+                    join user in db.tbl_user.AsNoTracking() on session.user_id equals user.id
+                    where session.id == request.SessionId && user.company_id == companyId
+                    select new { session.tbl_upload_id })
+                    .FirstOrDefaultAsync();
+                if (sessionInfo == null)
+                {
+                    ReportProgressTracker.Fail(jobId, "Session not found for this company.");
+                    return;
+                }
+
+                var logId = int.TryParse(sessionInfo.tbl_upload_id, NumberStyles.Integer, CultureInfo.InvariantCulture, out var linkedLogId)
+                    && linkedLogId > 0
+                    ? linkedLogId
+                    : checked((int)request.SessionId!.Value);
+                var zipUrl = RemoteLogZipUrlResolver.BuildUrl(configuration, backgroundContext, logId);
+                if (!TryValidateRemoteReportZipUrl(zipUrl))
+                {
+                    ReportProgressTracker.Fail(jobId, "The remote log ZIP URL is missing or invalid.");
+                    return;
+                }
+
+                ReportProgressTracker.Update(jobId, 10, "Downloading session ZIP...", 2);
+                var zipPath = Path.Combine(Path.GetTempPath(), $"signaltracker-app-report-{Guid.NewGuid():N}.zip");
+                try
+                {
+                    var client = _httpClientFactory.CreateClient();
+                    using var response = await client.GetAsync(zipUrl!, HttpCompletionOption.ResponseHeadersRead);
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        ReportProgressTracker.Fail(jobId, response.StatusCode == System.Net.HttpStatusCode.NotFound
+                            ? "The session ZIP was not found on the remote server."
+                            : "The session ZIP could not be downloaded.");
+                        return;
+                    }
+
+                    const long maxZipBytes = 512L * 1024 * 1024;
+                    if (response.Content.Headers.ContentLength is > maxZipBytes)
+                    {
+                        ReportProgressTracker.Fail(jobId, "The session ZIP exceeds the 512 MB limit.");
+                        return;
+                    }
+
+                    await using (var input = await response.Content.ReadAsStreamAsync())
+                    await using (var output = new FileStream(zipPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                        128 * 1024, useAsync: true))
+                    {
+                        var buffer = new byte[128 * 1024];
+                        long totalBytes = 0;
+                        int read;
+                        while ((read = await input.ReadAsync(buffer)) > 0)
+                        {
+                            totalBytes += read;
+                            if (totalBytes > maxZipBytes)
+                            {
+                                ReportProgressTracker.Fail(jobId, "The session ZIP exceeds the 512 MB limit.");
+                                return;
+                            }
+                            await output.WriteAsync(buffer.AsMemory(0, read));
+                        }
+                    }
+
+                    ReportProgressTracker.Update(jobId, 25, "Generating workbook from image_plot.csv...", 2);
+                    await using var zipStream = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    var upload = new FormFile(zipStream, 0, zipStream.Length, "LogZip", $"log_{logId}.zip")
+                    {
+                        Headers = new HeaderDictionary(),
+                        ContentType = "application/zip"
+                    };
+
+                    var runner = ActivatorUtilities.CreateInstance<ExcelReportController>(scope.ServiceProvider);
+                    runner.ControllerContext = new ControllerContext { HttpContext = backgroundContext };
+                    var zipResult = await runner.GenerateFromZip(new ZipReportUploadRequest
+                    {
+                        JobId = jobId,
+                        LogZip = upload,
+                        SessionIdOverride = request.SessionId,
+                        ProjectName = $"Session {request.SessionId}",
+                        ReportMode = request.ReportMode ?? request.SheetMode ?? request.Mode ?? "combined",
+                        EarfcnMode = request.EarfcnMode,
+                        EarfcnWise = request.EarfcnWise
+                    });
+
+                    if (zipResult is not FileContentResult reportFile || reportFile.FileContents.Length == 0)
+                    {
+                        var error = zipResult is ObjectResult objectResult
+                            ? GetReportErrorMessage(objectResult)
+                            : "The session ZIP did not produce an Excel report.";
+                        ReportProgressTracker.Fail(jobId, error);
+                        return;
+                    }
+
+                    ReportProgressTracker.Update(jobId, 92, "Uploading Excel report and preparing email delivery...", 2);
+                    try
+                    {
+                        var link = await _reportDelivery.UploadAndEmailAsync(reportFile.FileContents,
+                            reportFile.FileDownloadName ?? $"Walk_Test_Report_{request.SessionId}_{DateTime.Now:yyyy-MM-dd}.xlsx",
+                            companyId, $"Session {request.SessionId}", request.EmailIds ?? new List<string>(), CancellationToken.None);
+                        ReportProgressTracker.Complete(jobId, reportFile.FileDownloadName ?? "report.xlsx", externalDownloadUrl: link);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "Excel report S3/SMTP delivery failed for job {JobId}.", jobId);
+                        ReportProgressTracker.Fail(jobId, "Report generated, but S3 upload or email delivery failed. Check backend logs using this JobId.");
+                    }
+                }
+                finally
+                {
+                    try { System.IO.File.Delete(zipPath); } catch { }
+                }
+            }
+            catch (Exception ex)
+            {
+                ReportProgressTracker.Fail(jobId, "Report generation failed.");
+                _logger.LogError(ex, "Background ZIP-based Excel report failed for job {JobId}.", jobId);
+            }
+        }
+
+        private static bool TryValidateRemoteReportZipUrl(string? value)
+        {
+            return Uri.TryCreate(value, UriKind.Absolute, out var uri)
+                && string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(uri.Host, "apistracer.vinfocom.co.in", StringComparison.OrdinalIgnoreCase)
+                && uri.AbsolutePath.StartsWith("/uploaded_zippedlogs/", StringComparison.OrdinalIgnoreCase)
+                && uri.AbsolutePath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string GetReportErrorMessage(ObjectResult result)
+        {
+            if (result.Value != null)
+            {
+                var valueType = result.Value.GetType();
+                foreach (var propertyName in new[] { "message", "Message", "title", "Title" })
+                {
+                    var value = valueType.GetProperty(propertyName)?.GetValue(result.Value)?.ToString();
+                    if (!string.IsNullOrWhiteSpace(value)) return value;
+                }
+            }
+
+            return result.StatusCode switch
+            {
+                400 => "Report request was rejected. Check companyCode, sessionId, and recipient email IDs.",
+                404 => "The requested company, project, or session was not found.",
+                _ => $"Report generation was rejected by the backend (HTTP {result.StatusCode ?? 400})."
+            };
+        }
+
+        private async Task<IActionResult> GenerateCore(WalkTestExcelReportRequest request, bool isAppRequest)
         {
             if (request == null)
                 return BadRequest(new { Message = "Report request is required." });
 
-            if (request.ProjectId <= 0)
-                return BadRequest(new { Message = "ProjectId is required." });
+            if (request.ProjectId <= 0 && request.SessionId.GetValueOrDefault() <= 0
+                && (request.SessionIds == null || request.SessionIds.Count == 0))
+                return BadRequest(new { Message = "ProjectId or SessionId is required." });
 
             var jobId = ResolveJobId(request.JobId, Request);
+            List<string>? validatedRecipientEmails = null;
             Response.Headers["X-Job-Id"] = jobId;
             ReportProgressTracker.Update(jobId, 5, "Loading project details...", 2);
 
             try
             {
+                if (request.SessionId.GetValueOrDefault() > 0)
+                {
+                    request.SessionIds ??= new List<long>();
+                    request.SessionIds.Add(request.SessionId!.Value);
+                }
+
+                var authenticatedCompanyId = isAppRequest
+                    ? 0
+                    : _userScope.GetTargetCompanyId(User, null);
+                if (isAppRequest || (_userScope.IsSuperAdmin(User) && !string.IsNullOrWhiteSpace(request.CompanyCode)))
+                {
+                    authenticatedCompanyId = await _db.tbl_company.AsNoTracking()
+                        .Where(x => x.company_code == request.CompanyCode!.Trim())
+                        .Select(x => x.id)
+                        .FirstOrDefaultAsync(HttpContext.RequestAborted);
+                }
+
                 var project = await _db.tbl_project
                     .AsNoTracking()
                     .FirstOrDefaultAsync(x => x.id == request.ProjectId, HttpContext.RequestAborted);
 
+                if (project == null && request.ProjectId <= 0 && authenticatedCompanyId > 0)
+                {
+                    var requestedSessionIds = request.SessionIds?.Where(x => x > 0).Distinct().ToHashSet() ?? new HashSet<long>();
+                    var candidates = await _db.tbl_project.AsNoTracking()
+                        .Where(x => x.company_id == authenticatedCompanyId)
+                        .OrderByDescending(x => x.created_on)
+                        .ToListAsync(HttpContext.RequestAborted);
+                    project = candidates.FirstOrDefault(candidate =>
+                    {
+                        var projectSessionIds = ResolveSessionIds(null, candidate.ref_session_id).Select(x => (long)x).ToHashSet();
+                        return requestedSessionIds.Count > 0 && requestedSessionIds.All(projectSessionIds.Contains);
+                    });
+                    if (project != null)
+                        request.ProjectId = project.id;
+                }
+
+                // App report requests are scoped by company and session. Some deployments store
+                // the session relationship on tbl_network_log.session_id without linking it to
+                // tbl_project.ref_session_id, so allow a session report with no project metadata.
+                if (project == null && isAppRequest && authenticatedCompanyId > 0)
+                {
+                    var requestedSessionIds = request.SessionIds?.Where(x => x > 0).Distinct().ToList() ?? new List<long>();
+                    if (requestedSessionIds.Count > 0)
+                    {
+                        var ownedRequestedSessionCount = await (
+                            from session in _db.tbl_session.AsNoTracking()
+                            join user in _db.tbl_user.AsNoTracking() on session.user_id equals user.id
+                            where session.id.HasValue && requestedSessionIds.Contains(session.id.Value)
+                                && user.company_id == authenticatedCompanyId
+                            select session.id).Distinct().CountAsync(HttpContext.RequestAborted);
+
+                        if (ownedRequestedSessionCount == requestedSessionIds.Count)
+                        {
+                            var sessionLabel = requestedSessionIds.Count == 1
+                                ? $"Session {requestedSessionIds[0]}"
+                                : $"Sessions {string.Join("_", requestedSessionIds)}";
+                            project = new tbl_project
+                            {
+                                id = 0,
+                                company_id = authenticatedCompanyId,
+                                project_name = sessionLabel
+                            };
+                        }
+                    }
+                }
+
                 if (project == null)
                 {
-                    ReportProgressTracker.Fail(jobId, "Project not found.");
-                    return BadRequest(new { Message = "Project not found." });
+                    ReportProgressTracker.Fail(jobId, "No project or company-owned session was found for this request.");
+                    return BadRequest(new { Message = "No project or company-owned session was found for this request." });
+                }
+
+                var companyId = project.company_id.GetValueOrDefault();
+                if (companyId <= 0 || (!isAppRequest && !_userScope.IsSuperAdmin(User)
+                    && companyId != _userScope.GetTargetCompanyId(User, null)))
+                    return Forbid();
+                if ((isAppRequest || _userScope.IsSuperAdmin(User)) && authenticatedCompanyId > 0 && authenticatedCompanyId != companyId)
+                    return Forbid();
+
+                var companyCode = await _db.tbl_company.AsNoTracking()
+                    .Where(x => x.id == companyId)
+                    .Select(x => x.company_code)
+                    .FirstOrDefaultAsync(HttpContext.RequestAborted);
+                if (!string.IsNullOrWhiteSpace(request.CompanyCode)
+                    && !string.Equals(request.CompanyCode.Trim(), companyCode, StringComparison.OrdinalIgnoreCase))
+                    return Forbid();
+
+                if (isAppRequest)
+                {
+                    validatedRecipientEmails = request.EmailIds ?? new List<string>();
                 }
 
                 var sessionIds = ResolveSessionIds(request.SessionIds, project.ref_session_id);
@@ -321,6 +660,14 @@ namespace SignalTracker.Controllers
                     ReportProgressTracker.Fail(jobId, "No valid session IDs are available for this report.");
                     return BadRequest(new { Message = "No valid session IDs are available for this report." });
                 }
+
+                var ownedSessionCount = await (
+                    from session in _db.tbl_session.AsNoTracking()
+                    join user in _db.tbl_user.AsNoTracking() on session.user_id equals user.id
+                    where session.id.HasValue && sessionIds.Contains(session.id.Value) && user.company_id == companyId
+                    select session.id).Distinct().CountAsync(HttpContext.RequestAborted);
+                if (ownedSessionCount != sessionIds.Distinct().Count())
+                    return Forbid();
 
                 var earfcnWise = ResolveEarfcnWise(request.EarfcnMode, request.EarfcnWise, Request.HasFormContentType ? Request.Form : null, Request.Query);
 
@@ -344,9 +691,11 @@ namespace SignalTracker.Controllers
 
                 var reportMode = request.ReportMode ?? request.SheetMode ?? request.Mode ?? "separate";
                 var filterByImageName = ResolveFilterByImageName(request, Request.HasFormContentType ? Request.Form : null, Request.Query);
+                var reportName = project.project_name ?? $"Project {project.id}";
+                var reportFileId = project.id > 0 ? project.id.ToString(CultureInfo.InvariantCulture) : string.Join("_", sessionIds);
 
                 var workbook = BuildWorkbook(
-                    project.project_name ?? $"Project {project.id}",
+                    reportName,
                     sessionIds,
                     rows,
                     siteRows,
@@ -361,7 +710,38 @@ namespace SignalTracker.Controllers
 
                 ReportProgressTracker.Update(jobId, 88, "Packaging Excel workbook (.xlsx)...", 2);
                 var bytes = SimpleXlsxWriter.Write(workbook);
-                var filename = $"Walk_Test_Report_{request.ProjectId}_{DateTime.Now:yyyy-MM-dd}.xlsx";
+                var filename = $"Walk_Test_Report_{reportFileId}_{DateTime.Now:yyyy-MM-dd}.xlsx";
+
+                if (request.EmailReport)
+                {
+                    ReportProgressTracker.Update(jobId, 92, "Uploading Excel report and preparing email delivery...", 2);
+                    try
+                    {
+                        var link = await _reportDelivery.UploadAndEmailAsync(bytes, filename, companyId,
+                            reportName, validatedRecipientEmails, HttpContext.RequestAborted);
+                        ReportProgressTracker.Update(jobId, 96, "Excel saved to S3 and email sent.", 2);
+                        ReportProgressTracker.Complete(jobId, filename, externalDownloadUrl: link);
+                        return Ok(new { jobId, status = "completed", fileName = filename, downloadUrl = link, emailed = true });
+                    }
+                    catch (Exception ex)
+                    {
+                        // Return the generated workbook directly; do not retain it in the process-wide progress cache.
+                        _logger.LogError(ex, "Excel report S3/SMTP delivery failed for job {JobId}.", jobId);
+                        if (isAppRequest)
+                        {
+                            ReportProgressTracker.Fail(jobId, "Report generated, but S3 upload or email delivery failed. Check backend logs using this JobId.");
+                            return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+                            {
+                                jobId,
+                                status = "delivery_failed",
+                                message = "Report delivery is temporarily unavailable. Please retry later."
+                            });
+                        }
+                        ReportProgressTracker.Complete(jobId, filename);
+                        Response.Headers["X-Report-Delivery-Status"] = "failed";
+                        return File(bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", filename);
+                    }
+                }
 
                 ReportProgressTracker.Complete(jobId, filename, bytes: bytes);
                 return File(bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", filename);
@@ -767,7 +1147,8 @@ namespace SignalTracker.Controllers
                 var primarySessionId = sessionIds.Count > 0 ? sessionIds[0] : 0;
                 var filename = $"Walk_Test_Report_Zip_{primarySessionId}_{DateTime.Now:yyyy-MM-dd}.xlsx";
 
-                ReportProgressTracker.Complete(jobId, filename, bytes: bytes);
+                if (!HttpContext.Items.ContainsKey("DeferReportCompletion"))
+                    ReportProgressTracker.Complete(jobId, filename, bytes: bytes);
                 return File(bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", filename);
             }
             catch (Exception ex)
@@ -1789,6 +2170,7 @@ namespace SignalTracker.Controllers
 
                 r.Provider = NormalizeZipText(r.Provider);
                 r.Band = NormalizeZipText(r.Band);
+                if (!HasUsableWifiBand(r)) continue;
                 r.Network = NormalizeZipText(r.Network);
                 r.Pci = NormalizeZipText(r.Pci);
                 r.NodeBId = NormalizeZipText(r.NodeBId);
@@ -2530,6 +2912,7 @@ namespace SignalTracker.Controllers
                     WifiRssi = x.rssi,
                     WifiChannel = x.channel,
                     WifiPrimaryCellInfo = x.primary_cell_info_1,
+                    PrimaryCellInfo = x.primary_cell_info_1,
                     Provider = x.m_alpha_short ?? x.m_alpha_long,
                     Band = x.band,
                     BandSheetName = string.IsNullOrWhiteSpace(x.band) ? "Band" : x.band,
@@ -2544,6 +2927,7 @@ namespace SignalTracker.Controllers
                     NodeBId = x.nodeb_id,
                     CellId = x.cell_id,
                     Earfcn = x.earfcn,
+                    ExtraJson = x.extra_json,
                     Bler = x.bler,
                     VolteCall = x.volte_call,
                     Cqi = x.cqi,
@@ -2571,7 +2955,7 @@ namespace SignalTracker.Controllers
 
                 PopulateWifiReportFields(row);
                 if (!row.IsWifi)
-                    row.BandSheetName = ToBandSheetName(row.Band, row.Network, row.Earfcn, row.Primary, earfcnWise);
+                    row.BandSheetName = ResolveReportBandSheetName(row, earfcnWise);
             }
 
             return SelectReportCaptureRows(resultRows);
@@ -3015,7 +3399,7 @@ namespace SignalTracker.Controllers
 
         private static string ResolveReportMode(ZipReportUploadRequest? request, IFormCollection? form)
         {
-            string? raw = null;
+            string? raw = request?.ReportMode;
             if (form != null)
             {
                 if (form.TryGetValue("ReportMode", out var v1) && !string.IsNullOrWhiteSpace(v1)) raw = v1.ToString();
@@ -5360,6 +5744,104 @@ namespace SignalTracker.Controllers
             };
         }
 
+        private static string ResolveReportBandSheetName(WalkTestLogRow row, bool earfcnWise)
+        {
+            var extra = ExtractBandMetadataFromExtraJson(row.ExtraJson);
+            var band = IsMissingBandValue(row.Band) ? extra.Band : row.Band;
+            var earfcn = IsMissingBandValue(row.Earfcn) ? extra.Earfcn : row.Earfcn;
+
+            if (IsMissingBandValue(band) || IsMissingBandValue(earfcn))
+            {
+                var primary = ExtractBandMetadataFromCellInfo(row.PrimaryCellInfo);
+                if (IsMissingBandValue(band)) band = primary.Band;
+                if (IsMissingBandValue(earfcn)) earfcn = primary.Earfcn;
+            }
+
+            return ToBandSheetName(band, row.Network, earfcn, row.PrimaryCellInfo ?? row.Primary, earfcnWise);
+        }
+
+        private static bool IsMissingBandValue(string? value) =>
+            string.IsNullOrWhiteSpace(value)
+            || value.Equals("NA", StringComparison.OrdinalIgnoreCase)
+            || value.Equals("N/A", StringComparison.OrdinalIgnoreCase)
+            || value.Equals("Unknown", StringComparison.OrdinalIgnoreCase)
+            || value.Equals("Unknown Band", StringComparison.OrdinalIgnoreCase)
+            || value.Equals("null", StringComparison.OrdinalIgnoreCase)
+            || value is "@" or "-1" or "0";
+
+        private static (string? Band, string? Earfcn) ExtractBandMetadataFromExtraJson(string? extraJson)
+        {
+            if (string.IsNullOrWhiteSpace(extraJson)) return (null, null);
+
+            string? band = null;
+            string? earfcn = null;
+            try
+            {
+                using var document = JsonDocument.Parse(extraJson);
+                void Visit(JsonElement element, int depth)
+                {
+                    if (depth > 32 || band != null && earfcn != null) return;
+                    if (element.ValueKind == JsonValueKind.Object)
+                    {
+                        foreach (var property in element.EnumerateObject())
+                        {
+                            var key = Regex.Replace(property.Name, "[^A-Za-z0-9]", "").ToLowerInvariant();
+                            var value = property.Value.ValueKind is JsonValueKind.String or JsonValueKind.Number
+                                ? property.Value.ToString().Trim()
+                                : null;
+
+                            if (value != null && IsMissingBandValue(band)
+                                && key is "band" or "bandname" or "frequencyband" or "freqband" or "lteband" or "nrband")
+                                band = value;
+                            else if (value != null && IsMissingBandValue(earfcn)
+                                && key is "earfcn" or "lteearfcn" or "arfcn" or "nrarfcn" or "nrarfcn" or "uarfcn")
+                                earfcn = value;
+
+                            if (property.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                                Visit(property.Value, depth + 1);
+                            else if (property.Value.ValueKind == JsonValueKind.String)
+                            {
+                                var nested = property.Value.GetString()?.Trim();
+                                if (!string.IsNullOrEmpty(nested) && (nested.StartsWith("{") || nested.StartsWith("[")))
+                                {
+                                    try
+                                    {
+                                        using var nestedDocument = JsonDocument.Parse(nested);
+                                        Visit(nestedDocument.RootElement, depth + 1);
+                                    }
+                                    catch (JsonException) { }
+                                }
+                            }
+                        }
+                    }
+                    else if (element.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var item in element.EnumerateArray()) Visit(item, depth + 1);
+                    }
+                }
+
+                Visit(document.RootElement, 0);
+            }
+            catch (JsonException) { }
+
+            return (band, earfcn);
+        }
+
+        private static (string? Band, string? Earfcn) ExtractBandMetadataFromCellInfo(string? cellInfo)
+        {
+            if (string.IsNullOrWhiteSpace(cellInfo)) return (null, null);
+
+            var bandMatch = Regex.Match(cellInfo,
+                @"(?:^|[\s,;{])(?:m?band|frequencyBand|freqBand)\s*[:=]\s*['""]?([BbNn]?\d{1,3}[A-Za-z]?)",
+                RegexOptions.IgnoreCase);
+            var earfcnMatch = Regex.Match(cellInfo,
+                @"(?:earfcn|arfcn|uarfcn|bcch)\s*[:=]\s*['""]?(\d{1,7})",
+                RegexOptions.IgnoreCase);
+            return (
+                bandMatch.Success ? bandMatch.Groups[1].Value : null,
+                earfcnMatch.Success ? earfcnMatch.Groups[1].Value : null);
+        }
+
         private static string ToBandSheetName(string? band, string? network, string? earfcn = null, string? primaryCellInfo = null, bool earfcnWise = false)
         {
             var value = (band ?? string.Empty).Trim();
@@ -5447,6 +5929,14 @@ namespace SignalTracker.Controllers
         public sealed class WalkTestExcelReportRequest
         {
             public string? JobId { get; set; }
+            public string? CompanyCode { get; set; }
+            public long? SessionId { get; set; }
+            public string? Region { get; set; }
+            public string? EmailId { get; set; }
+            [JsonPropertyName("email_id")] public string? EmailIdSnake { get; set; }
+            public List<string>? EmailIds { get; set; }
+            [JsonPropertyName("email_ids")] public List<string>? EmailIdsSnake { get; set; }
+            public bool EmailReport { get; set; }
             public int ProjectId { get; set; }
             public List<long>? SessionIds { get; set; }
             public string? Provider { get; set; }
@@ -5481,6 +5971,7 @@ namespace SignalTracker.Controllers
             public string? WifiSsid { get; set; }
             public string? WifiBssid { get; set; }
             public string? WifiPrimaryCellInfo { get; set; }
+            public string? PrimaryCellInfo { get; set; }
             public ReportThresholdConfig? WifiThresholds { get; set; }
             public string? Provider { get; set; }
             public string? Band { get; set; }
@@ -5496,6 +5987,7 @@ namespace SignalTracker.Controllers
             public string? NodeBId { get; set; }
             public string? CellId { get; set; }
             public string? Earfcn { get; set; }
+            public string? ExtraJson { get; set; }
             public string? Bler { get; set; }
             public string? VolteCall { get; set; }
             public float? Cqi { get; set; }

@@ -261,21 +261,6 @@ namespace SignalTracker.Controllers
             }
         }
 
-        private async Task InvalidateProjectListCachesAsync()
-        {
-            if (_redis?.IsConnected != true)
-                return;
-
-            try
-            {
-                await _redis.DeleteByPatternAsync("mapview:*:projects:*");
-            }
-            catch
-            {
-                // Best effort only.
-            }
-        }
-
         private static List<T> SliceCachedPage<T>(IReadOnlyList<T> rows, int limit, int offset)
         {
             if (rows.Count == 0)
@@ -6275,7 +6260,7 @@ public async Task<JsonResult> CreateProjectWithPolygons([FromBody] CreateProject
             project   = createdProjectData
         };
 
-        await InvalidateProjectListCachesAsync();
+        await ProjectListCache.InvalidateAsync(_redis);
     }
     catch (Exception ex)
     {
@@ -8984,7 +8969,7 @@ public async Task<IActionResult> UpdateProjectSessions([FromBody] UpdateProjectS
         project.ref_session_id = sessionIds.Any() ? string.Join(",", sessionIds) : null;
         await db.SaveChangesAsync();
         await RefreshProjectL3FlagFromSessionsAsync(project.id);
-        await InvalidateProjectListCachesAsync();
+        await ProjectListCache.InvalidateAsync(_redis);
         await InvalidateMapViewCachesAsync();
 
         return Ok(new
@@ -9085,7 +9070,7 @@ public async Task<IActionResult> UpdateProjectSiteSize([FromBody] UpdateProjectS
             AddParam(updateCmd, "@projectId", model.ProjectId);
             await updateCmd.ExecuteNonQueryAsync();
 
-            await InvalidateProjectListCachesAsync();
+            await ProjectListCache.InvalidateAsync(_redis);
             await InvalidateMapViewCachesAsync();
 
             return Ok(new
@@ -12984,8 +12969,7 @@ public JsonResult GetPredictionLog(
                         rssi = float.TryParse(item.rssi, NumberStyles.Float, ci, out var rssiVal)
                             ? rssiVal : (float?)null,
 
-                        rsrp = float.TryParse(item.rsrp, NumberStyles.Float, ci, out var rsrpVal)
-                            ? rsrpVal : (float?)null,
+                        rsrp = NetworkLogRadioMetrics.ParseRsrp(item.rsrp, NumberStyles.Float),
 
                         rsrq = float.TryParse(item.rsrq, NumberStyles.Float, ci, out var rsrqVal)
                             ? rsrqVal : (float?)null,
@@ -16330,7 +16314,7 @@ public async Task<IActionResult> CreateSimpleProject([FromBody] CreateProjectMod
         await TryUpdateProjectGridSizeAsync(newProject.id, model.GridSize ?? model.grid_size);
         await TryUpdateProjectLogGridAsync(newProject.id, model.LogGrid ?? model.log_grid);
         await TryUpdateProjectSiteSizeAsync(newProject.id, 1m);
-        await InvalidateProjectListCachesAsync();
+        await ProjectListCache.InvalidateAsync(_redis);
 
         response.Status = 1;
         response.Message = "Project created successfully with associated sessions.";
@@ -17427,10 +17411,15 @@ public async Task<IActionResult> GetProjects([FromQuery] int? company_id = null)
             });
         }
 
-        var cacheKey = BuildMapViewCacheKey("projects-v3-map-valid-sessions", GetProjectListCacheScope(), targetCompanyId, useUserScope ? currentUserId : 0);
-        var cached = await TryGetMapViewCacheAsync<object>(cacheKey);
-        if (cached != null)
-            return Json(cached);
+        var cacheVersion = await ProjectListCache.GetVersionAsync(_redis);
+        var cacheKey = cacheVersion == null ? null : BuildMapViewCacheKey(
+            ProjectListCache.KeyPrefix, GetProjectListCacheScope(), targetCompanyId, useUserScope ? currentUserId : 0, cacheVersion);
+        if (cacheKey != null)
+        {
+            var cached = await TryGetMapViewCacheAsync<object>(cacheKey);
+            if (cached != null)
+                return Json(cached);
+        }
 
         // 2. Query with company filter + joined region geometry.
         List<object> projects;
@@ -17455,7 +17444,9 @@ public async Task<IActionResult> GetProjects([FromQuery] int? company_id = null)
 
         message.Status = 1;
         message.Data = projects;
-        await SetMapViewCacheAsync(cacheKey, message);
+        // A refresh that started before a project change can only fill its old cache key.
+        if (cacheKey != null)
+            await SetMapViewCacheAsync(cacheKey, message);
     }
     catch (OperationCanceledException)
     {

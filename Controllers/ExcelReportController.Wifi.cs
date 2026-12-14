@@ -46,6 +46,16 @@ public partial class ExcelReportController
     private static string WifiBandName(string? band) =>
         string.IsNullOrWhiteSpace(band) || band == "@" ? "Wi-Fi (Unknown Band)" : band.Trim();
 
+    private static bool HasUsableWifiBand(WalkTestLogRow row)
+    {
+        if (!row.IsWifi) return true;
+        var band = row.Band?.Trim();
+        return !string.IsNullOrEmpty(band) && band != "@"
+            && !band.Equals("Unknown", StringComparison.OrdinalIgnoreCase)
+            && !band.Equals("Unknown Band", StringComparison.OrdinalIgnoreCase)
+            && !band.Equals("Wi-Fi (Unknown Band)", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static List<WalkTestLogRow> ExtractWifiRows(ZipArchive archive, ZipArchiveEntry entry, long sessionId)
     {
         var rows = new List<WalkTestLogRow>();
@@ -118,7 +128,7 @@ public partial class ExcelReportController
         // Match ZIP detection for saved sessions: Wi-Fi plot readings take precedence
         // over the companion cellular diagnostics, without affecting other sessions.
         var wifiSessions = rows.Where(r => r.IsWifi).Select(r => r.SessionId).ToHashSet();
-        return wifiSessions.Count == 0 ? rows : rows.Where(r => r.IsWifi || !wifiSessions.Contains(r.SessionId)).ToList();
+        return rows.Where(r => HasUsableWifiBand(r) && (r.IsWifi || !wifiSessions.Contains(r.SessionId))).ToList();
     }
 
     private static List<LegendStatRow> CalculateWifiLegendStatistics(

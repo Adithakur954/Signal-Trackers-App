@@ -347,6 +347,7 @@ public L3EventController(
             [FromQuery(Name = "project_id")] int? projectIdAlt = null,
             [FromQuery] string? sessionIds = null,
             [FromQuery(Name = "session_ids")] string? sessionIdsAlt = null,
+            [FromQuery] bool previewOnly = false,
             CancellationToken cancellationToken = default)
         {
             var selectedProjectId = projectId ?? projectIdAlt;
@@ -356,7 +357,6 @@ public L3EventController(
             var requestedSessionText = FirstNonBlank(sessionIds, sessionIdsAlt);
             var requestedSessionIds = ParseSessionIds(requestedSessionText);
             var hasExplicitSessionSelection = requestedSessionIds.Count > 0;
-            var restrictToSelectedSessions = hasExplicitSessionSelection;
             if (!string.IsNullOrWhiteSpace(requestedSessionText) && requestedSessionIds.Count == 0)
                 return BadRequest(new { status = 0, message = "sessionIds must contain positive numeric session IDs." });
 
@@ -385,7 +385,7 @@ public L3EventController(
                 .AsNoTracking()
                 .Where(session => session.id.HasValue);
 
-            if (restrictToSelectedSessions)
+            if (hasExplicitSessionSelection)
             {
                 sessionsQuery = sessionsQuery.Where(session => requestedSessionIds.Contains(session.id!.Value));
             }
@@ -414,8 +414,12 @@ public L3EventController(
             if (!hasExplicitSessionSelection)
             {
                 sessionsQuery = sessionsQuery.Where(session => session.id!.Value > lastImportedSessionId);
-                if (projectSessionIds is { Count: > 0 })
-                    sessionsQuery = sessionsQuery.Where(session => projectSessionIds.Contains(session.id!.Value));
+                if (projectSessionIds != null)
+                {
+                    sessionsQuery = projectSessionIds.Count == 0
+                        ? sessionsQuery.Where(session => false)
+                        : sessionsQuery.Where(session => projectSessionIds.Contains(session.id!.Value));
+                }
             }
 
             var sessions = await sessionsQuery
@@ -433,7 +437,7 @@ public L3EventController(
                 .OrderBy(session => session.Id)
                 .ToListAsync(cancellationToken);
 
-            if (!hasExplicitSessionSelection)
+            if (previewOnly)
             {
                 return Ok(new
                 {
@@ -692,7 +696,7 @@ public L3EventController(
             if (projectId is > 0)
             {
                 await RecalculateProjectL3EventFlagsAsync(projectId!.Value, cancellationToken);
-                await InvalidateProjectListCachesAsync();
+                await ProjectListCache.InvalidateAsync(_redis);
             }
 
             return Ok(new
@@ -921,7 +925,7 @@ public L3EventController(
                         }
 
                         await tx.CommitAsync(cancellationToken);
-                        await InvalidateProjectListCachesAsync();
+                        await ProjectListCache.InvalidateAsync(_redis);
 
                         return Ok(new
                         {
@@ -1101,7 +1105,7 @@ public L3EventController(
                         await RecalculateProjectL3EventFlagsAsync(nextProjectId.Value, cancellationToken);
 
                     await tx.CommitAsync(cancellationToken);
-                    await InvalidateProjectListCachesAsync();
+                    await ProjectListCache.InvalidateAsync(_redis);
 
                     return Ok(new
                     {
@@ -1253,7 +1257,7 @@ public L3EventController(
                     }
 
                     await tx.CommitAsync(cancellationToken);
-                    await InvalidateProjectListCachesAsync();
+                    await ProjectListCache.InvalidateAsync(_redis);
                     return Ok(new
                     {
                         status = 1,
@@ -2017,21 +2021,6 @@ public L3EventController(
             return 0;
         }
 
-        private async Task InvalidateProjectListCachesAsync()
-        {
-            if (_redis?.IsConnected != true)
-                return;
-
-            try
-            {
-                await _redis.DeleteByPatternAsync("mapview:*:projects:*");
-            }
-            catch
-            {
-                // Best effort only.
-            }
-        }
-
         private Task UpdateUploadHistoryOriginalFileNameAsync(int uploadId, string fileName, CancellationToken cancellationToken)
         {
             return ExecuteNonQueryAsync(
@@ -2290,7 +2279,7 @@ public L3EventController(
                 await UpdateSessionL3EventFlagsAsync(sessionId.Value, l3Rows > 0, eventRows > 0, cancellationToken);
 
             await CreateMapViewController().PersistDiagnosticCallSummaryAsync(sessionId.GetValueOrDefault(), existingHistoryId, uploadId, cancellationToken);
-            await InvalidateProjectListCachesAsync();
+            await ProjectListCache.InvalidateAsync(_redis);
         }
 
         private async Task<int?> ResolveSessionIdForUploadAsync(int uploadId, CancellationToken cancellationToken)

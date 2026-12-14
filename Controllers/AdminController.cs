@@ -39,7 +39,7 @@ namespace SignalTracker.Controllers
         private static bool? _hasSessionUserIndex;
         private static readonly SemaphoreSlim[] SessionIndexGates = Enumerable.Range(0, 128)
             .Select(_ => new SemaphoreSlim(1, 1)).ToArray();
-        private static long _sessionCacheGeneration;
+        private const string UploadedNetworkSessionSql = "(s.type = 'network' AND NULLIF(TRIM(s.tbl_upload_id), '') IS NOT NULL)";
 
 private int GetTargetCompanyId(int? explicitCompanyId)
 {
@@ -536,7 +536,7 @@ private bool UseCurrentUserScope(int targetCompanyId, int currentUserId)
 
         private async Task InvalidateCalculatedCachesAsync()
         {
-            Interlocked.Increment(ref _sessionCacheGeneration);
+            await DriveSessionListCache.InvalidateAsync(_redis);
             if (!IsRedisReady)
                 return;
 
@@ -3023,11 +3023,12 @@ public async Task<IActionResult> OutdoorCount(
         private static string BuildSessionDataExistsSql(IReadOnlyCollection<string> availableTables)
         {
             return availableTables.Contains("tbl_network_log")
-                ? @"EXISTS (
+                 ? $@"EXISTS (
                     SELECT 1
                     FROM tbl_network_log nl
                     WHERE nl.session_id = s.id
-                      AND nl.lat IS NOT NULL
+                       AND ({UploadedNetworkSessionSql} OR (
+                       nl.lat IS NOT NULL
                       AND nl.lon IS NOT NULL
                       AND UPPER(TRIM(COALESCE(nl.band, ''))) <> 'UNKNOWN'
                       AND nl.primary_cell_info_1 IS NOT NULL
@@ -3047,7 +3048,7 @@ public async Task<IActionResult> OutdoorCount(
                           OR UPPER(CONCAT_WS(' ', COALESCE(nl.network, ''), COALESCE(nl.band, ''), COALESCE(nl.primary_cell_info_1, ''), COALESCE(nl.all_neigbor_cell_info, ''))) LIKE '%NCI%'
                           OR UPPER(CONCAT_WS(' ', COALESCE(nl.network, ''), COALESCE(nl.band, ''), COALESCE(nl.primary_cell_info_1, ''), COALESCE(nl.all_neigbor_cell_info, ''))) REGEXP '(^|[^A-Z0-9])NR([^A-Z0-9]|$)'
                           OR UPPER(CONCAT_WS(' ', COALESCE(nl.network, ''), COALESCE(nl.band, ''), COALESCE(nl.primary_cell_info_1, ''), COALESCE(nl.all_neigbor_cell_info, ''))) REGEXP '(^|[^A-Z0-9])N[0-9]{1,3}([^A-Z0-9]|$)'
-                      )
+                       )))
                     LIMIT 1
                 )"
                 : "1 = 0";
@@ -3088,36 +3089,35 @@ public async Task<IActionResult> OutdoorCount(
             public DateTime ExpiresAtUtc { get; set; }
         }
 
-        private async Task<(T? Value, string Source)> TryGetSessionCacheAsync<T>(string key, long generation)
+        private async Task<(T? Value, string Source)> TryGetSessionCacheAsync<T>(string key, DriveSessionListCache.Snapshot cache)
             where T : SessionCacheEntry
         {
-            var memoryKey = $"{key}:local:{generation}";
-            if (!IsRedisReady && _cache.TryGetValue<T>(memoryKey, out var local) && local!.ExpiresAtUtc > DateTime.UtcNow)
-                return (local, "MEMORY");
-
-            var read = await _redis.GetObjectWithStatusAsync<T>(key);
-            var cached = read.Value;
-            if (cached != null && cached.ExpiresAtUtc > DateTime.UtcNow)
+            var memoryKey = cache.MemoryKey(key);
+            if (cache.RedisAvailable)
             {
-                _cache.Set(memoryKey, cached, new DateTimeOffset(cached.ExpiresAtUtc));
-                return (cached, "REDIS");
+                var read = await _redis.GetObjectWithStatusAsync<T>(cache.RedisKey(key));
+                if (read.Value is { } cached && cached.ExpiresAtUtc > DateTime.UtcNow)
+                {
+                    _cache.Set(memoryKey, cached, new DateTimeOffset(cached.ExpiresAtUtc));
+                    return (cached, "REDIS");
+                }
+                if (read.Status != RedisCacheReadStatus.Unavailable)
+                {
+                    _cache.Remove(memoryKey);
+                    return (null, "MISS");
+                }
             }
-            if (read.Status != RedisCacheReadStatus.Unavailable)
-            {
-                // A Redis miss may be a cross-instance invalidation; do not resurrect the local copy.
-                _cache.Remove(memoryKey);
-                return (null, "MISS");
-            }
-            return _cache.TryGetValue<T>(memoryKey, out local) && local!.ExpiresAtUtc > DateTime.UtcNow
+            return _cache.TryGetValue<T>(memoryKey, out var local) && local!.ExpiresAtUtc > DateTime.UtcNow
                 ? (local, "MEMORY") : (null, "UNAVAILABLE");
         }
 
-        private async Task CacheSessionEntryAsync<T>(string key, T value, long generation) where T : SessionCacheEntry
+        private async Task CacheSessionEntryAsync<T>(string key, T value, DriveSessionListCache.Snapshot cache) where T : SessionCacheEntry
         {
             var ttl = (int)(value.ExpiresAtUtc - DateTime.UtcNow).TotalSeconds;
             if (ttl <= 0) return;
-            _cache.Set($"{key}:local:{generation}", value, new DateTimeOffset(value.ExpiresAtUtc));
-            await CacheObjectAsync(key, value, ttl);
+            _cache.Set(cache.MemoryKey(key), value, new DateTimeOffset(value.ExpiresAtUtc));
+            if (cache.RedisAvailable)
+                await CacheObjectAsync(cache.RedisKey(key), value, ttl);
         }
 
         public class SessionsPageResponse : SessionCacheEntry
@@ -3184,7 +3184,6 @@ public async Task<IActionResult> GetSessions(
     [FromQuery] bool includeTotalCount = true)
 {
     var totalWatch = Stopwatch.StartNew();
-    var cacheGeneration = Volatile.Read(ref _sessionCacheGeneration);
     int targetCompanyId = GetTargetCompanyId(company_id);
     int currentUserId = _userScope.GetCurrentUserId(User);
     bool useUserScope = !_userScope.IsSuperAdmin(User) && targetCompanyId == 0 && currentUserId > 0;
@@ -3226,10 +3225,11 @@ public async Task<IActionResult> GetSessions(
         search, sessionType, sessionId, userDetails, startDate, startTime, endDate, endTime,
         startLocation, endLocation, distance, captureFrequency, sessionRemarks, fromDate, toDate, includeTotalCount
     });
-    var filterKey = "sessions:list:v9:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(filterIdentity)));
+    var sessionCache = await DriveSessionListCache.ReadAsync(_redis);
+    var filterKey = "sessions:list:v10:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(filterIdentity)));
     var indexCacheKey = includeTotalCount ? filterKey + ":index" : $"{filterKey}:window:{page}:size:{pageSize}";
     var cacheKey = $"{filterKey}:page:{page}:size:{pageSize}";
-    var (cached, cacheSource) = await TryGetSessionCacheAsync<SessionsPageResponse>(cacheKey, cacheGeneration);
+    var (cached, cacheSource) = await TryGetSessionCacheAsync<SessionsPageResponse>(cacheKey, sessionCache);
     if (cached != null)
     {
         foreach (var session in cached.Data)
@@ -3275,16 +3275,22 @@ public async Task<IActionResult> GetSessions(
             parameters.Add(("@targetCompanyId", targetCompanyId));
         }
 
+        var dateBounds = new List<string>();
         if (!string.IsNullOrWhiteSpace(fromDate) && DateTime.TryParse(fromDate, out var from))
         {
-            where.Add("s.start_time >= @fromDate");
+            dateBounds.Add(">= @fromDate");
             parameters.Add(("@fromDate", from.Date));
         }
 
         if (!string.IsNullOrWhiteSpace(toDate) && DateTime.TryParse(toDate, out var to))
         {
-            where.Add("s.start_time < @toDateExclusive");
+            dateBounds.Add("< @toDateExclusive");
             parameters.Add(("@toDateExclusive", to.Date.AddDays(1)));
+        }
+        if (dateBounds.Count > 0)
+        {
+            string OnDate(string column) => string.Join(" AND ", dateBounds.Select(bound => $"{column} {bound}"));
+            where.Add($"(({OnDate("s.start_time")}) OR ({UploadedNetworkSessionSql} AND {OnDate("s.uploaded_on")}))");
         }
 
         void AddLikeFilter(string sql, string parameterName, string value)
@@ -3304,7 +3310,12 @@ public async Task<IActionResult> GetSessions(
             )", "@search", search);
         }
 
-        if (!string.IsNullOrWhiteSpace(sessionType))
+        if (sessionType.Equals("Drive", StringComparison.OrdinalIgnoreCase))
+        {
+            where.Add($"(s.type LIKE @sessionType OR {UploadedNetworkSessionSql})");
+            parameters.Add(("@sessionType", $"%{sessionType}%"));
+        }
+        else if (!string.IsNullOrWhiteSpace(sessionType))
             AddLikeFilter("s.type LIKE @sessionType", "@sessionType", sessionType);
 
         if (!string.IsNullOrWhiteSpace(sessionId))
@@ -3350,16 +3361,16 @@ public async Task<IActionResult> GetSessions(
             AddLikeFilter("DATE_FORMAT(s.end_time, '%Y-%m-%d %H:%i:%s') LIKE @endTime", "@endTime", endTime);
 
         var indexWatch = Stopwatch.StartNew();
-        var (sessionIndex, indexSource) = await TryGetSessionCacheAsync<SessionsIndexCache>(indexCacheKey, cacheGeneration);
+        var (sessionIndex, indexSource) = await TryGetSessionCacheAsync<SessionsIndexCache>(indexCacheKey, sessionCache);
         var indexCacheHit = sessionIndex != null && sessionIndex.ExpiresAtUtc > DateTime.UtcNow;
         if (!indexCacheHit)
         {
             // Bound concurrent builds without retaining a lock for every filter combination.
-            var gate = SessionIndexGates[(indexCacheKey.GetHashCode() & int.MaxValue) % SessionIndexGates.Length];
+            var gate = SessionIndexGates[(sessionCache.MemoryKey(indexCacheKey).GetHashCode() & int.MaxValue) % SessionIndexGates.Length];
             await gate.WaitAsync(HttpContext.RequestAborted);
             try
             {
-                (sessionIndex, indexSource) = await TryGetSessionCacheAsync<SessionsIndexCache>(indexCacheKey, cacheGeneration);
+                (sessionIndex, indexSource) = await TryGetSessionCacheAsync<SessionsIndexCache>(indexCacheKey, sessionCache);
                 indexCacheHit = sessionIndex != null && sessionIndex.ExpiresAtUtc > DateTime.UtcNow;
                 if (!indexCacheHit)
                 {
@@ -3394,7 +3405,7 @@ public async Task<IActionResult> GetSessions(
                             sessionIndex.Ids.Add(Convert.ToInt32(reader.GetValue(0), CultureInfo.InvariantCulture));
                     }
                     sessionIndex.ExpiresAtUtc = DateTime.UtcNow.AddSeconds(300);
-                    await CacheSessionEntryAsync(indexCacheKey, sessionIndex, cacheGeneration);
+                    await CacheSessionEntryAsync(indexCacheKey, sessionIndex, sessionCache);
                 }
             }
             finally
@@ -3499,7 +3510,7 @@ public async Task<IActionResult> GetSessions(
             ExpiresAtUtc = sessionIndex.ExpiresAtUtc
         };
 
-        await CacheSessionEntryAsync(cacheKey, pageResponse, cacheGeneration);
+        await CacheSessionEntryAsync(cacheKey, pageResponse, sessionCache);
         Response.Headers["Server-Timing"] = FormattableString.Invariant(
             $"session_index;dur={indexWatch.Elapsed.TotalMilliseconds:F1}, session_page;dur={pageWatch.Elapsed.TotalMilliseconds:F1}, total;dur={totalWatch.Elapsed.TotalMilliseconds:F1}");
 

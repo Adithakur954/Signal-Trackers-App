@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using SignalTracker.Models;
+using SignalTracker.Services;
 
 namespace SignalTracker.Controllers
 {
@@ -11,8 +12,10 @@ namespace SignalTracker.Controllers
     [Authorize]
     public class ExcelZipReportController : ExcelReportController
     {
-        public ExcelZipReportController(ApplicationDbContext db, IHttpClientFactory httpClientFactory)
-            : base(db, httpClientFactory)
+        public ExcelZipReportController(ApplicationDbContext db, IHttpClientFactory httpClientFactory,
+            UserScopeService userScope, ExcelReportDeliveryService reportDelivery,
+            ILogger<ExcelReportController> logger, IServiceScopeFactory scopeFactory)
+            : base(db, httpClientFactory, userScope, reportDelivery, logger, scopeFactory)
         {
         }
     }

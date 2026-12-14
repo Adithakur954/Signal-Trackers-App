@@ -1152,6 +1152,7 @@ namespace SignalTracker.Controllers
         public string? Title { get; set; }
         public string? GeneratedBy { get; set; }
         public string? ProjectName { get; set; }
+        public string? ReportMode { get; set; }
         public long? SessionIdOverride { get; set; }
 
         // Optional: e.g. "B3" or "B3,B8". "ALL" or empty = no filter (default).
