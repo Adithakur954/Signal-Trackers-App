@@ -671,7 +671,9 @@ namespace SignalTracker.Services
                 ["band"] = "VARCHAR(100) NULL",
                 ["rf_identity_key"] = "VARCHAR(255) NULL",
                 ["sector_identity_key"] = "VARCHAR(255) NULL",
-                ["site_sector_band_key"] = "VARCHAR(255) NULL"
+                ["site_sector_band_key"] = "VARCHAR(255) NULL",
+                ["serving_pci"] = "INT NULL",
+                ["serving_earfcn"] = "INT NULL"
             };
 
             await using var checkCommand = conn.CreateCommand();
@@ -2217,7 +2219,8 @@ namespace SignalTracker.Services
                      @node_b_id{i}, @cell_id{i},
                      @operator{i}, @created_at{i}, @site_id{i}, @nodeb_id_cell_id{i},
                      @legacy_nodeb_id_cell_id{i}, @sector{i}, @band{i},
-                     @rf_identity_key{i}, @sector_identity_key{i}, @site_sector_band_key{i}, @technology{i})");
+                     @rf_identity_key{i}, @sector_identity_key{i}, @site_sector_band_key{i}, @technology{i},
+                     @serving_pci{i}, @serving_earfcn{i})");
 
                     PythonBridgeDbTool.AddParam(command, $"@project_id{i}", RowValue(row, "project_id") ?? request.ProjectId);
                     PythonBridgeDbTool.AddParam(command, $"@job_id{i}", RowValue(row, "job_id") ?? request.JobId);
@@ -2244,6 +2247,8 @@ namespace SignalTracker.Services
                     PythonBridgeDbTool.AddParam(command, $"@sector_identity_key{i}", RowValue(row, "sector_identity_key"));
                     PythonBridgeDbTool.AddParam(command, $"@site_sector_band_key{i}", RowValue(row, "site_sector_band_key"));
                     PythonBridgeDbTool.AddParam(command, $"@technology{i}", technology);
+                    PythonBridgeDbTool.AddParam(command, $"@serving_pci{i}", RowValue(row, "serving_pci"));
+                    PythonBridgeDbTool.AddParam(command, $"@serving_earfcn{i}", RowValue(row, "serving_earfcn"));
                 }
 
                 command.CommandText = $@"
@@ -2254,7 +2259,8 @@ namespace SignalTracker.Services
                      node_b_id, cell_id,
                      `operator`, created_at, site_id, nodeb_id_cell_id,
                      legacy_nodeb_id_cell_id, sector, band,
-                     rf_identity_key, sector_identity_key, site_sector_band_key, Technology)
+                     rf_identity_key, sector_identity_key, site_sector_band_key, Technology,
+                     serving_pci, serving_earfcn)
                     VALUES
                     {string.Join(",", valuesSql)};";
 
