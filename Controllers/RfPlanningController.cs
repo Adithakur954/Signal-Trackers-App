@@ -1,4 +1,7 @@
 using System.Globalization;
+using System.IO.Compression;
+using System.Xml;
+using System.Xml.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -228,24 +231,55 @@ public sealed class RfPlanningController(IDbConnectionProvider provider, RfPlann
         name = string.IsNullOrWhiteSpace(name) ? Path.GetFileNameWithoutExtension(file.FileName) : name.Trim();
         if (name.Length is 0 or > 200 || file.Length is <= 0 or > 2_000_000)
             return BadRequest("Provide a name and an antenna pattern file up to 2 MB.");
-        string data;
+        var patterns = new List<(string Name, string Data)>();
         try
         {
-            using var reader = new StreamReader(file.OpenReadStream());
-            data = ParseAntenna(await reader.ReadToEndAsync(cancellationToken));
+            await using var input = file.OpenReadStream();
+            if (file.FileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            {
+                using var archive = new ZipArchive(input, ZipArchiveMode.Read);
+                var entries = archive.Entries.Where(entry => entry.Name.Length > 0).ToList();
+                if (entries.Count is 0 or > 128 || entries.Any(entry => entry.Length > 2_000_000) ||
+                    entries.Sum(entry => entry.Length) > 16_000_000)
+                    return BadRequest("ZIP must contain 1–128 patterns and at most 16 MB of extracted data.");
+                foreach (var entry in entries)
+                {
+                    using var reader = new StreamReader(entry.Open());
+                    var buffer = new char[(int)entry.Length + 1];
+                    var length = await reader.ReadBlockAsync(buffer, cancellationToken);
+                    if (length == buffer.Length) throw new InvalidDataException();
+                    var parts = entry.FullName.Replace('\\', '/').Split('/');
+                    var model = parts.Length > 1 ? parts[^2] : null;
+                    var label = string.Join(" / ", new[] { model, Path.GetFileNameWithoutExtension(entry.Name) }.Where(x => !string.IsNullOrWhiteSpace(x)));
+                    if (label.Length is 0 or > 200) throw new InvalidDataException();
+                    patterns.Add((label, ParseAntenna(new string(buffer, 0, length))));
+                }
+            }
+            else
+            {
+                using var reader = new StreamReader(input);
+                patterns.Add((name, ParseAntenna(await reader.ReadToEndAsync(cancellationToken))));
+            }
         }
-        catch (Exception ex) when (ex is InvalidDataException or JsonException)
+        catch (Exception ex) when (ex is InvalidDataException or JsonException or XmlException or FormatException)
         {
-            return BadRequest("Upload an MSI antenna pattern or JSON with horizontal and vertical angle/loss arrays.");
+            return BadRequest("Upload valid PAP, MSI or JSON antenna patterns, individually or in a ZIP.");
         }
-        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(data));
         await using var connection = await OpenAsync(cancellationToken);
-        await using var command = Command(connection, null, """
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var ids = new List<long>();
+        foreach (var pattern in patterns.OrderBy(pattern => pattern.Data, StringComparer.Ordinal))
+        {
+            var hash = SHA256.HashData(Encoding.UTF8.GetBytes(pattern.Data));
+            await using var command = Command(connection, transaction, """
             INSERT INTO antenna_patterns (user_id, name, content_hash, pattern) VALUES (@owner, @name, @hash, @pattern)
             ON DUPLICATE KEY UPDATE id=LAST_INSERT_ID(id);
-            """, ("@owner", Owner), ("@name", name), ("@hash", hash), ("@pattern", data));
-        await command.ExecuteNonQueryAsync(cancellationToken);
-        return Ok(new { id = command.LastInsertedId });
+            """, ("@owner", Owner), ("@name", pattern.Name), ("@hash", hash), ("@pattern", pattern.Data));
+            await command.ExecuteNonQueryAsync(cancellationToken);
+            ids.Add(command.LastInsertedId);
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return Ok(new { id = ids.Count == 1 ? (long?)ids[0] : null, ids = ids.Distinct(), files = patterns.Count });
     }
 
     [HttpGet("antenna-patterns")]
@@ -478,6 +512,8 @@ public sealed class RfPlanningController(IDbConnectionProvider provider, RfPlann
 
     private static string ParseAntenna(string input)
     {
+        if (input.TrimStart().StartsWith('<'))
+            return ParsePap(input);
         var horizontal = new List<double[]>();
         var vertical = new List<double[]>();
         var metadata = new SortedDictionary<string, string>(StringComparer.Ordinal);
@@ -539,6 +575,49 @@ public sealed class RfPlanningController(IDbConnectionProvider provider, RfPlann
             if (plane.Select(point => point[0]).Distinct().Count() != plane.Count) throw new InvalidDataException();
         }
         return JsonSerializer.Serialize(new { metadata, horizontal, vertical });
+    }
+
+    private static string ParsePap(string input)
+    {
+        using var reader = XmlReader.Create(new StringReader(input), new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = 2_000_000
+        });
+        var root = XDocument.Load(reader).Root;
+        if (root == null || root.Name.LocalName != "AntennaPatterns") throw new InvalidDataException();
+        var ns = root.Name.Namespace;
+        var horizontalPlanes = ReadPlanes("Horizontal", "Inclination");
+        var verticalPlanes = ReadPlanes("Vertical", "Orientation");
+        return JsonSerializer.Serialize(new
+        {
+            format = "pap", valueType = "relativeGainDb",
+            horizontal = horizontalPlanes[0].points, vertical = verticalPlanes[0].points,
+            horizontalPlanes = horizontalPlanes.Select(plane => new { inclinationDeg = plane.offset, plane.points }),
+            verticalPlanes = verticalPlanes.Select(plane => new { orientationDeg = plane.offset, plane.points })
+        });
+
+        (double offset, double[][] points)[] ReadPlanes(string axis, string offsetName)
+        {
+            var elements = root.Element(ns + (axis + "Patterns"))?.Elements(ns + (axis + "Pattern")).ToArray();
+            if (elements == null || elements.Length is 0 or > 64) throw new InvalidDataException();
+            return elements.Select(element =>
+            {
+                double Number(string key) => ParseNumber(element.Element(ns + key)?.Value);
+                var start = Number("StartAngle");
+                var end = Number("EndAngle");
+                var step = Number("Step");
+                var offset = Number(offsetName);
+                var gains = (element.Element(ns + "Gains")?.Value ?? "").Split(';', StringSplitOptions.TrimEntries);
+                if (gains.Length is 0 or > 3600 || step <= 0 || start < -360 || end > 360 ||
+                    Math.Abs(start + (gains.Length - 1) * step - end) > 0.000001)
+                    throw new InvalidDataException();
+                return (offset, gains.Select((gain, index) => new[] { start + index * step, ParseNumber(gain) }).ToArray());
+            }).ToArray();
+        }
+
+        static double ParseNumber(string? value) =>
+            double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) && double.IsFinite(number)
+                ? number : throw new InvalidDataException();
     }
 
     internal static JsonElement ParseJson(string json)
