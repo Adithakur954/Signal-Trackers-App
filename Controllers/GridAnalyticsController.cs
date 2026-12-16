@@ -1544,6 +1544,8 @@ namespace SignalTracker.Controllers
                             MAX(CASE WHEN meta.status IS NOT NULL AND meta.status <> '' THEN meta.status END),
                             'stored'
                         ) AS status,
+                        MAX(CASE WHEN meta.target_type IS NOT NULL AND meta.target_type <> '' THEN meta.target_type END) AS target_type,
+                        MAX(CASE WHEN meta.target_id IS NOT NULL AND meta.target_id <> '' THEN meta.target_id END) AS target_id,
                         MAX(COALESCE(meta.created_at, opt.created_at)) AS created_at
                     FROM (
                         SELECT
@@ -1571,7 +1573,9 @@ namespace SignalTracker.Controllers
                     var internalScenarioId = rdr.IsDBNull(2) ? (int?)null : Convert.ToInt32(rdr.GetValue(2));
                     var scenarioName = rdr.IsDBNull(3) ? "" : Convert.ToString(rdr.GetValue(3)) ?? "";
                     var status = rdr.IsDBNull(4) ? "" : Convert.ToString(rdr.GetValue(4)) ?? "";
-                    var createdAt = rdr.IsDBNull(5) ? (DateTime?)null : Convert.ToDateTime(rdr.GetValue(5));
+                    var targetType = rdr.IsDBNull(5) ? "" : Convert.ToString(rdr.GetValue(5)) ?? "";
+                    var targetId = rdr.IsDBNull(6) ? "" : Convert.ToString(rdr.GetValue(6)) ?? "";
+                    var createdAt = rdr.IsDBNull(7) ? (DateTime?)null : Convert.ToDateTime(rdr.GetValue(7));
                     rows.Add(new
                     {
                         scenario_id = publicScenarioId,
@@ -1579,6 +1583,8 @@ namespace SignalTracker.Controllers
                         internal_scenario_id = internalScenarioId,
                         scenario_name = scenarioName,
                         status,
+                        target_type = targetType,
+                        target_id = targetId,
                         created_at = createdAt
                     });
                 }
@@ -1976,18 +1982,21 @@ WHERE spo.tbl_project_id = @pid{scenarioFilterClause};";
             if (baselineRows.Count == 0 && optimizedRows.Count == 0)
                 return new List<PredPoint>();
 
-            // If no optimized badges/status rows are available, optimized should behave
-            // as baseline (no changed sectors to substitute).
+            // Stored RF results without site-scenario membership must not silently
+            // turn into a baseline-only optimized grid.
             if (!selectionKeys.HasAny)
+            {
+                if (optimizedRows.Count > 0)
+                    throw new InvalidOperationException("Optimized prediction results have no matching saved site changes for this scenario. Verify the prediction run's site-scenario link and rerun the linked scenario.");
                 return baselineRows.ToList();
+            }
 
             var selectedOptimizedRows = optimizedRows
                 .Where(row => IsRowInOptimizedSelection(row, selectionKeys))
                 .ToList();
 
-            // Keep baseline when optimized table doesn't have corresponding prediction points.
             if (selectedOptimizedRows.Count == 0)
-                return baselineRows.ToList();
+                throw new InvalidOperationException("No optimized prediction rows match the saved site changes for this scenario. Run optimized prediction for the selected site scenario before computing its grid.");
 
             var availableOptimizedKeys = BuildSelectionKeysFromPredictionPoints(selectedOptimizedRows);
 

@@ -19205,6 +19205,9 @@ public async Task<IActionResult> GetSitePredictionOptimised(
 
         var optimizedColumns = await GetTableColumnSetAsync(conn, "lte_prediction_optimised_results");
         var baselineColumns = await GetTableColumnSetAsync(conn, "lte_prediction_baseline_results");
+        var optimizedSiteColumns = selectedScenario.HasValue
+            ? await GetTableColumnSetAsync(conn, "site_prediction_optimized")
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string? optimizedCombinedColumn = null;
         foreach (var candidate in new[] { "node_b_cell_id", "nodeb_id_cell_id" })
         {
@@ -19364,7 +19367,10 @@ public async Task<IActionResult> GetSitePredictionOptimised(
             string? scenarioClause = null;
             if (optimizedColumns.Contains("public_scenario_id") && optimizedColumns.Contains("scenario_id"))
             {
-                scenarioClause = "(o.`public_scenario_id` = @scenario_id OR (o.`public_scenario_id` IS NULL AND o.`scenario_id` = @scenario_id))";
+                // The UI uses the public scenario number, while older callers and
+                // job-status responses can send lte_optimization_scenarios.id.
+                // Both columns identify the same optimized result set.
+                scenarioClause = "(o.`public_scenario_id` = @scenario_id OR o.`scenario_id` = @scenario_id)";
             }
             else if (optimizedColumns.Contains("public_scenario_id"))
             {
@@ -19381,6 +19387,61 @@ public async Task<IActionResult> GetSitePredictionOptimised(
             }
         }
         var baselineWhere = BuildWhereClause("b", baselineColumns, baselineSectorColumn, baselineBandColumn);
+
+        // A scenario can contain a newly added site which has no baseline rows.
+        // The old whole-request fallback below would return unrelated baseline
+        // rows whenever the optimized lookup missed that site's identity. Track
+        // scenario membership separately so a new-site request cannot silently
+        // display baseline data as if it were optimized data.
+        var scenarioSiteWhere = "1=0";
+        var scenarioSiteLookupValues = new List<string>();
+        if (selectedScenario.HasValue && optimizedSiteColumns.Count > 0)
+        {
+            var scenarioSiteAnd = new List<string>();
+            if (projectId.HasValue && optimizedSiteColumns.Contains("tbl_project_id"))
+                scenarioSiteAnd.Add("s.`tbl_project_id` = @project_id");
+            if (optimizedSiteColumns.Contains("scenario"))
+                scenarioSiteAnd.Add("s.`scenario` = @scenario_id");
+
+            var scenarioSiteLookups = new List<string>();
+            scenarioSiteLookupValues = lookupSiteIds
+                .Concat(lookupNodeBIds)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            var hasScenarioSiteLookup = scenarioSiteLookupValues.Count > 0 && optimizedSiteColumns.Contains("site");
+            var hasScenarioCellLookup = lookupCellIds.Count > 0 && optimizedSiteColumns.Contains("cell_id");
+
+            if (hasScenarioSiteLookup && hasScenarioCellLookup)
+            {
+                scenarioSiteLookups.Add($"({InLookup("s", "site", "scenario_site_id", scenarioSiteLookupValues)} AND {InLookup("s", "cell_id", "cell_id", lookupCellIds)})");
+            }
+            else
+            {
+                if (hasScenarioSiteLookup)
+                    scenarioSiteLookups.Add(InLookup("s", "site", "scenario_site_id", scenarioSiteLookupValues));
+                if (hasScenarioCellLookup)
+                    scenarioSiteLookups.Add(InLookup("s", "cell_id", "cell_id", lookupCellIds));
+            }
+
+            // Site+cell is the stable membership key for a newly added site.
+            // Do not add sector/band as extra AND conditions here: their display
+            // aliases can differ from the scenario table even when the site is
+            // valid, which would re-enable the incorrect baseline fallback.
+            if (scenarioSiteLookups.Count == 0 &&
+                !string.IsNullOrWhiteSpace(lookupSector) &&
+                optimizedSiteColumns.Contains("sector"))
+                scenarioSiteLookups.Add(Eq("s", "sector", "sector_lookup"));
+            if (scenarioSiteLookups.Count == 0 &&
+                !string.IsNullOrWhiteSpace(trimmedBand) &&
+                optimizedSiteColumns.Contains("band"))
+                scenarioSiteLookups.Add(Eq("s", "band", "band_lookup"));
+
+            if (scenarioSiteLookups.Count > 0 && scenarioSiteAnd.Count > 0)
+            {
+                scenarioSiteAnd.Add($"({string.Join(" OR ", scenarioSiteLookups)})");
+                scenarioSiteWhere = string.Join(" AND ", scenarioSiteAnd);
+            }
+        }
 
         var optimizedSectorSelect = !string.IsNullOrWhiteSpace(optimizedSectorColumn)
             ? $"o.`{optimizedSectorColumn}` AS sector_lookup"
@@ -19408,6 +19469,12 @@ WITH optimized_source AS (
     FROM lte_prediction_optimised_results o
     WHERE {optimizedWhere}
     {optimizedPolygonFilter}
+),
+scenario_site_rows AS (
+    SELECT 1 AS present
+    FROM site_prediction_optimized s
+    WHERE {scenarioSiteWhere}
+    LIMIT 1
 ),
 optimized_rows AS (
     SELECT *
@@ -19458,7 +19525,8 @@ SELECT
     b.site_id, b.node_b_cell_id, b.sector_lookup, b.band,
     'lte_prediction_baseline_results' AS source_table
 FROM baseline_rows b
-WHERE NOT EXISTS (SELECT 1 FROM optimized_rows);";
+WHERE NOT EXISTS (SELECT 1 FROM optimized_rows)
+  AND NOT EXISTS (SELECT 1 FROM scenario_site_rows);";
 
         if (projectId.HasValue) Add(cmd, "@project_id", projectId.Value);
         if (polygonIds.Count > 0) Add(cmd, "@pid", projectId!.Value);
@@ -19468,8 +19536,13 @@ WHERE NOT EXISTS (SELECT 1 FROM optimized_rows);";
         for (var i = 0; i < lookupCellIds.Count; i++) Add(cmd, $"@cell_id_{i}", lookupCellIds[i]);
         for (var i = 0; i < lookupNodeBCellIds.Count; i++) Add(cmd, $"@node_b_cell_id_{i}", lookupNodeBCellIds[i]);
         if (!string.IsNullOrWhiteSpace(lookupSector)) Add(cmd, "@sector_lookup", lookupSector);
-        if (!string.IsNullOrWhiteSpace(trimmedBand) && (!string.IsNullOrWhiteSpace(optimizedBandColumn) || !string.IsNullOrWhiteSpace(baselineBandColumn)))
+        if (!string.IsNullOrWhiteSpace(trimmedBand) &&
+            (!string.IsNullOrWhiteSpace(optimizedBandColumn) ||
+             !string.IsNullOrWhiteSpace(baselineBandColumn) ||
+             optimizedSiteColumns.Contains("band")))
             Add(cmd, "@band_lookup", trimmedBand);
+        for (var i = 0; i < scenarioSiteLookupValues.Count; i++)
+            Add(cmd, $"@scenario_site_id_{i}", scenarioSiteLookupValues[i]);
         if (selectedScenario.HasValue) Add(cmd, "@scenario_id", selectedScenario.Value);
 
         var rows = new List<Dictionary<string, object?>>();
