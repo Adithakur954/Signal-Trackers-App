@@ -69,6 +69,9 @@ namespace SignalTracker.Models
         [Column("baseline_median_pci")] public double? baseline_median_pci { get; set; }
         [Column("baseline_min_pci")] public double? baseline_min_pci { get; set; }
         [Column("baseline_max_pci")] public double? baseline_max_pci { get; set; }
+        [Column("baseline_best_pci_avg")] public int? baseline_best_pci_avg { get; set; }
+        [Column("baseline_best_pci_min")] public int? baseline_best_pci_min { get; set; }
+        [Column("baseline_best_pci_max")] public int? baseline_best_pci_max { get; set; }
         [Column("baseline_avg_rsrq")]   public double? baseline_avg_rsrq { get; set; }
         [Column("baseline_avg_sinr")]   public double? baseline_avg_sinr { get; set; }
         [Column("baseline_median_rsrp")]public double? baseline_median_rsrp { get; set; }
@@ -93,6 +96,9 @@ namespace SignalTracker.Models
         [Column("optimized_median_pci")] public double? optimized_median_pci { get; set; }
         [Column("optimized_min_pci")] public double? optimized_min_pci { get; set; }
         [Column("optimized_max_pci")] public double? optimized_max_pci { get; set; }
+        [Column("optimized_best_pci_avg")] public int? optimized_best_pci_avg { get; set; }
+        [Column("optimized_best_pci_min")] public int? optimized_best_pci_min { get; set; }
+        [Column("optimized_best_pci_max")] public int? optimized_best_pci_max { get; set; }
         [Column("optimized_avg_rsrq")]   public double? optimized_avg_rsrq { get; set; }
         [Column("optimized_avg_sinr")]   public double? optimized_avg_sinr { get; set; }
         [Column("optimized_median_rsrp")]public double? optimized_median_rsrp { get; set; }

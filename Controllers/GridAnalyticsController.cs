@@ -189,7 +189,9 @@ namespace SignalTracker.Controllers
                             optimized_bands LONGTEXT NULL,
 
                             baseline_avg_pci DOUBLE, baseline_median_pci DOUBLE, baseline_min_pci DOUBLE, baseline_max_pci DOUBLE,
+                            baseline_best_pci_avg INT, baseline_best_pci_min INT, baseline_best_pci_max INT,
                             optimized_avg_pci DOUBLE, optimized_median_pci DOUBLE, optimized_min_pci DOUBLE, optimized_max_pci DOUBLE,
+                            optimized_best_pci_avg INT, optimized_best_pci_min INT, optimized_best_pci_max INT,
                             diff_avg_pci DOUBLE, diff_median_pci DOUBLE, diff_min_pci DOUBLE, diff_max_pci DOUBLE,
 
                             baseline_avg_rsrp DOUBLE, baseline_avg_rsrq DOUBLE, baseline_avg_sinr DOUBLE,
@@ -470,6 +472,8 @@ namespace SignalTracker.Controllers
 
                         var bm = ComputeMetrics(bData);
                         var om = ComputeMetrics(oData);
+                        var baselineBestPci = ComputeBestPci(bData);
+                        var optimizedBestPci = ComputeBestPci(oData);
                         var diff = ComputeDiff(bm, om);
                         var baselineBestOperators = ComputeBestOperators(bData);
                         var optimizedBestOperators = ComputeBestOperators(oData);
@@ -495,6 +499,9 @@ namespace SignalTracker.Controllers
                             baseline_median_pci = bm.median_pci,
                             baseline_min_pci = bm.min_pci,
                             baseline_max_pci = bm.max_pci,
+                            baseline_best_pci_avg = baselineBestPci.avg,
+                            baseline_best_pci_min = baselineBestPci.min,
+                            baseline_best_pci_max = baselineBestPci.max,
                             baseline_median_rsrp = bm.median_rsrp, baseline_median_rsrq = bm.median_rsrq, baseline_median_sinr = bm.median_sinr,
                             baseline_min_rsrp = bm.min_rsrp, baseline_min_rsrq = bm.min_rsrq, baseline_min_sinr = bm.min_sinr,
                             baseline_max_rsrp = bm.max_rsrp, baseline_max_rsrq = bm.max_rsrq, baseline_max_sinr = bm.max_sinr,
@@ -508,6 +515,9 @@ namespace SignalTracker.Controllers
                             optimized_median_pci = om.median_pci,
                             optimized_min_pci = om.min_pci,
                             optimized_max_pci = om.max_pci,
+                            optimized_best_pci_avg = optimizedBestPci.avg,
+                            optimized_best_pci_min = optimizedBestPci.min,
+                            optimized_best_pci_max = optimizedBestPci.max,
                             optimized_median_rsrp = om.median_rsrp, optimized_median_rsrq = om.median_rsrq, optimized_median_sinr = om.median_sinr,
                             optimized_min_rsrp = om.min_rsrp, optimized_min_rsrq = om.min_rsrq, optimized_min_sinr = om.min_sinr,
                             optimized_max_rsrp = om.max_rsrp, optimized_max_rsrq = om.max_rsrq, optimized_max_sinr = om.max_sinr,
@@ -853,7 +863,7 @@ namespace SignalTracker.Controllers
                     ? await ResolveScenarioIdAsync(conn, projectId, scenario_id)
                     : null;
                 var normalizedTechnology = NormalizeGridTechnologyScope(technology);
-                string cacheKey = $"gridanalytics:v5:{GetCurrentCountryScope()}:{projectId}:{regionId ?? 0}:{normalizedVersion}:{effectiveScenarioId?.ToString() ?? "none"}:{normalizedTechnology}";
+                string cacheKey = $"gridanalytics:v6:{GetCurrentCountryScope()}:{projectId}:{regionId ?? 0}:{normalizedVersion}:{effectiveScenarioId?.ToString() ?? "none"}:{normalizedTechnology}";
                 if (_redis != null && _redis.IsConnected)
                 {
                     try
@@ -1681,15 +1691,19 @@ namespace SignalTracker.Controllers
         {
             var pciColumns = from scope in new[] { "baseline", "optimized", "diff" }
                              from stat in new[] { "avg", "median", "min", "max" }
-                             select $"{scope}_{stat}_pci";
+                             select (Name: $"{scope}_{stat}_pci", Type: "DOUBLE NULL");
+            var bestPciColumns = from scope in new[] { "baseline", "optimized" }
+                                 from stat in new[] { "avg", "min", "max" }
+                                 select (Name: $"{scope}_best_pci_{stat}", Type: "INT NULL");
+            var requiredColumns = pciColumns.Concat(bestPciColumns).ToList();
             while (true)
             {
-                var missing = pciColumns.Where(column => !columns.Contains(column)).ToList();
+                var missing = requiredColumns.Where(column => !columns.Contains(column.Name)).ToList();
                 if (missing.Count == 0)
                     return;
 
                 await using var cmd = conn.CreateCommand();
-                var clauses = missing.Select(column => $"ADD COLUMN `{column}` DOUBLE NULL");
+                var clauses = missing.Select(column => $"ADD COLUMN `{column.Name}` {column.Type}");
                 cmd.CommandText = $"ALTER TABLE grid_analytics_results {string.Join(", ", clauses)};";
                 try
                 {
@@ -1700,7 +1714,7 @@ namespace SignalTracker.Controllers
                 {
                     // Another request may have upgraded the table first.
                     columns = await GetTableColumnSetAsync(conn, "grid_analytics_results");
-                    if (!missing.Any(columns.Contains))
+                    if (!missing.Any(column => columns.Contains(column.Name)))
                         throw;
                 }
             }
@@ -2254,6 +2268,47 @@ WHERE spo.tbl_project_id = @pid{scenarioFilterClause};";
             };
         }
 
+        private static (int? avg, int? min, int? max) ComputeBestPci(List<PredPoint> pts)
+        {
+            var byPci = (pts ?? new List<PredPoint>())
+                .Where(p => p.Pci.HasValue)
+                .GroupBy(p => p.Pci!.Value)
+                .Select(group =>
+                {
+                    var rsrp = group.Where(p => p.Rsrp.HasValue).Select(p => p.Rsrp!.Value).ToList();
+                    return (
+                        Pci: group.Key,
+                        Count: group.Count(),
+                        AvgRsrp: rsrp.Count > 0 ? rsrp.Average() : (double?)null,
+                        MinRsrp: rsrp.Count > 0 ? rsrp.Min() : (double?)null,
+                        MaxRsrp: rsrp.Count > 0 ? rsrp.Max() : (double?)null);
+                })
+                .ToList();
+
+            if (byPci.Count == 0) return (null, null, null);
+
+            int PickBest(Func<(int Pci, int Count, double? AvgRsrp, double? MinRsrp, double? MaxRsrp), double?> scoreSelector)
+            {
+                var scored = byPci
+                    .Where(candidate => scoreSelector(candidate) is not null)
+                    .OrderByDescending(candidate => scoreSelector(candidate))
+                    .ThenByDescending(candidate => candidate.Count)
+                    .ThenBy(candidate => candidate.Pci)
+                    .ToList();
+                if (scored.Count > 0) return scored[0].Pci;
+
+                return byPci
+                    .OrderByDescending(candidate => candidate.Count)
+                    .ThenBy(candidate => candidate.Pci)
+                    .First().Pci;
+            }
+
+            return (
+                PickBest(candidate => (double?)candidate.AvgRsrp),
+                PickBest(candidate => (double?)candidate.MinRsrp),
+                PickBest(candidate => (double?)candidate.MaxRsrp));
+        }
+
         private static GridDifference ComputeDiff(GridMetrics b, GridMetrics o)
         {
             return new GridDifference
@@ -2294,6 +2349,9 @@ WHERE spo.tbl_project_id = @pid{scenarioFilterClause};";
                         median_pci = s.baseline_median_pci,
                         min_pci = s.baseline_min_pci,
                         max_pci = s.baseline_max_pci,
+                        best_pci_avg = s.baseline_best_pci_avg,
+                        best_pci_min = s.baseline_best_pci_min,
+                        best_pci_max = s.baseline_best_pci_max,
                         median_rsrp = s.baseline_median_rsrp, median_rsrq = s.baseline_median_rsrq, median_sinr = s.baseline_median_sinr,
                         min_rsrp = s.baseline_min_rsrp, min_rsrq = s.baseline_min_rsrq, min_sinr = s.baseline_min_sinr,
                         max_rsrp = s.baseline_max_rsrp, max_rsrq = s.baseline_max_rsrq, max_sinr = s.baseline_max_sinr,
@@ -2311,6 +2369,9 @@ WHERE spo.tbl_project_id = @pid{scenarioFilterClause};";
                         median_pci = s.optimized_median_pci,
                         min_pci = s.optimized_min_pci,
                         max_pci = s.optimized_max_pci,
+                        best_pci_avg = s.optimized_best_pci_avg,
+                        best_pci_min = s.optimized_best_pci_min,
+                        best_pci_max = s.optimized_best_pci_max,
                         median_rsrp = s.optimized_median_rsrp, median_rsrq = s.optimized_median_rsrq, median_sinr = s.optimized_median_sinr,
                         min_rsrp = s.optimized_min_rsrp, min_rsrq = s.optimized_min_rsrq, min_sinr = s.optimized_min_sinr,
                         max_rsrp = s.optimized_max_rsrp, max_rsrq = s.optimized_max_rsrq, max_sinr = s.optimized_max_sinr,
@@ -2484,6 +2545,9 @@ WHERE spo.tbl_project_id = @pid{scenarioFilterClause};";
             public double? median_pci { get; set; }
             public double? min_pci { get; set; }
             public double? max_pci { get; set; }
+            public int? best_pci_avg { get; set; }
+            public int? best_pci_min { get; set; }
+            public int? best_pci_max { get; set; }
             public int point_count { get; set; }
             public List<string> bands { get; set; } = new();
             public double? avg_rsrp { get; set; }
