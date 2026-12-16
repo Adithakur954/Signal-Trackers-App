@@ -33,6 +33,7 @@ temp_build_bridge_check/
 UploadedExcels/*
 !UploadedExcels/.gitkeep
 App_Data/DataProtectionKeys/*
+App_Data/rf-planning/
 !App_Data/DataProtectionKeys/.gitkeep
 
 *.log

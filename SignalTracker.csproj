@@ -45,6 +45,8 @@
     <EmbeddedResource Include="Database\Migrations\005_rf_log_company_email.sql" LogicalName="SignalTracker.RfLogCompanyEmailSchema.sql" />
     <EmbeddedResource Include="Database\Migrations\006_rf_mobile_upload_credentials.sql" LogicalName="SignalTracker.RfMobileCredentialSchema.sql" />
     <EmbeddedResource Include="Database\Migrations\007_rf_mobile_enrollments.sql" LogicalName="SignalTracker.RfMobileEnrollmentSchema.sql" />
+    <EmbeddedResource Include="Database\Migrations\009_rf_planning_library.sql" LogicalName="SignalTracker.RfPlanningLibrary.sql" />
+    <None Update="scripts\rf_planning_rasters.py" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
   <!-- Packages (single group) -->
   <ItemGroup>
