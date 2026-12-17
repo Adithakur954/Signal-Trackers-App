@@ -5728,6 +5728,8 @@ if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
                   __SESSION_SCOPE_CLAUSE__
             ");
 
+                    sqlBuilder.AppendLine("GROUP BY operatorName, network");
+
                     if (opSet is { Count: > 0 })
                     {
                         var opParams = new List<string>();
@@ -5764,7 +5766,6 @@ if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
                             : $"HAVING network IN ({string.Join(", ", netParams)})");
                     }
 
-                    sqlBuilder.AppendLine("GROUP BY operatorName, network");
                     sqlBuilder.AppendLine("ORDER BY value DESC;");
 
                     cmd.CommandText = sqlBuilder.ToString().Replace("__SESSION_SCOPE_CLAUSE__", sessionScopeClause);
