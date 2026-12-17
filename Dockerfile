@@ -14,9 +14,6 @@ RUN dotnet publish -c Release -o /app/publish --no-restore
 
 # Use the official ASP.NET Core runtime image for the final, smaller image
 FROM mcr.microsoft.com/dotnet/aspnet:8.0 AS final
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3-rasterio python3-pil \
-    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /app/publish .
 ENTRYPOINT ["dotnet", "SignalTracker.dll"]
