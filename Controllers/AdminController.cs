@@ -5624,7 +5624,7 @@ if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
                 : "ALL";
 
             var companyScope = await GetDashboardCompanyCacheScopeAsync(targetCompanyId, useUserScope ? currentUserId : 0);
-            string cacheKey = $"OpSamples:v4:{GetCacheCountryScope()}:{companyScope}:{opKey}:{netKey}:{fromKey}:{toKey}";
+            string cacheKey = $"OpSamples:v5:{GetCacheCountryScope()}:{companyScope}:{opKey}:{netKey}:{fromKey}:{toKey}";
 
             // =========================================================
             // 3. TRY REDIS
@@ -5705,7 +5705,7 @@ if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
                           OR UPPER(TRIM(n.network)) LIKE '%GSM%'
                           OR UPPER(TRIM(n.network)) LIKE '%GPRS%' THEN '2G'
                         ELSE TRIM(n.network)
-                    END AS network,
+                    END AS networkBucket,
                     COUNT(*) AS value,
                     ROUND(AVG(COALESCE(n.rsrp, 0)), 2) AS avg_rsrp,
                     ROUND(AVG(COALESCE(n.rsrq, 0)), 2) AS avg_rsrq,
@@ -5728,7 +5728,7 @@ if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
                   __SESSION_SCOPE_CLAUSE__
             ");
 
-                    sqlBuilder.AppendLine("GROUP BY operatorName, network");
+                    sqlBuilder.AppendLine("GROUP BY operatorName, networkBucket");
 
                     if (opSet is { Count: > 0 })
                     {
@@ -5762,8 +5762,8 @@ if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
                         }
 
                         sqlBuilder.AppendLine(opSet is { Count: > 0 }
-                            ? $"   AND network IN ({string.Join(", ", netParams)})"
-                            : $"HAVING network IN ({string.Join(", ", netParams)})");
+                            ? $"   AND networkBucket IN ({string.Join(", ", netParams)})"
+                            : $"HAVING networkBucket IN ({string.Join(", ", netParams)})");
                     }
 
                     sqlBuilder.AppendLine("ORDER BY value DESC;");
