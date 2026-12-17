@@ -12,6 +12,7 @@ namespace SignalTracker.Models.ZipImport
         public bool Success { get; set; }
         public int SessionId { get; set; }
         public long NetworkLogInserted { get; set; }
+        public long NetworkLogBlerUpdated { get; set; }
         public long NetworkNeighbourInserted { get; set; }
         public long SubSessionInserted { get; set; }
         public long CsPayloadRows { get; set; }

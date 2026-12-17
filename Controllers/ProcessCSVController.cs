@@ -799,11 +799,19 @@ public IActionResult UploadSitePrediction(
                     List<string> imageList = new();
                     List<string> insightFiles = new();
 
+                    var offlineBler = fileType == 1 ? new NetworkLogOfflineBler() : null;
                     bool isZipFile = IsValidZip(directorypath);
 
                     if (isZipFile)
                     {
                         (files, imageList) = ExtractZipAndSeparateFiles(directorypath, extractpath);
+                        if (offlineBler != null)
+                            foreach (var payload in Directory.EnumerateFiles(extractpath, "*.ndjson", SearchOption.AllDirectories)
+                                .Where(path => NetworkLogOfflineBler.IsPayloadFile(Path.GetFileName(path))))
+                            {
+                                using var payloadReader = System.IO.File.OpenText(payload);
+                                offlineBler.Read(payloadReader);
+                            }
                         insightFiles = Directory.GetFiles(extractpath, "*.*", SearchOption.AllDirectories)
                             .Where(file => Path.GetFileName(file).StartsWith("insights", StringComparison.OrdinalIgnoreCase)
                                 && Path.GetExtension(file).Equals(".txt", StringComparison.OrdinalIgnoreCase))
@@ -982,7 +990,7 @@ public IActionResult UploadSitePrediction(
 	                                    continue;
 	                                }
 
-	                                bool worksheetOk = ProcessNetLogWorkSheet(sessionId, resolvedCompanyId, file, imageList, excelID, ref rowInserted, ref rowUpdated, out errorList, outerTx);
+	                                bool worksheetOk = ProcessNetLogWorkSheet(sessionId, resolvedCompanyId, file, imageList, excelID, ref rowInserted, ref rowUpdated, out errorList, outerTx, offlineBler);
 	                                IsValidSheet = IsValidSheet && worksheetOk;
 	                            }
                             else if (fileType == 2)
@@ -1200,7 +1208,7 @@ public IActionResult UploadSitePrediction(
 
                 var destinationPath = GetNormalizedDestinationPath(extractPath, entry.FullName);
                 var extension = Path.GetExtension(destinationPath);
-                if (string.IsNullOrEmpty(extension) || !AllowedZipExtensions.Contains(extension))
+                if (!AllowedZipExtensions.Contains(extension) && !NetworkLogOfflineBler.IsPayloadFile(entry.Name))
                 {
                     continue;
                 }
@@ -1338,7 +1346,7 @@ public IActionResult UploadSitePrediction(
 	    ref int rowInserted,
     ref int rowUpdated,
     out List<string> errorList,
-    Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction? outerTx = null)
+    Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction? outerTx = null, NetworkLogOfflineBler? offlineBler = null)
 {
 	    bool isColValValid = true;
 	    errorList = new();
@@ -1634,6 +1642,9 @@ public IActionResult UploadSitePrediction(
                     entity.lon);
                 if (psSubSessionId.HasValue)
                     entity.tbl_sub_session_ps_id = psSubSessionId.Value;
+
+                if (offlineBler?.Find(entity) is { } bler && !IsPrimaryNo(row.Primary))
+                    NetworkLogOfflineBler.TryAddMetric(entity, bler);
 
                 if (IsPrimaryNo(row.Primary))
                     neighbourLogsToInsert.Add(ToNeighbourLog(entity));
