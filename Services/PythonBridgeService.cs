@@ -17,11 +17,15 @@ namespace SignalTracker.Services
     public class PythonBridgeService
     {
         private const int DefaultBatchSize = 2000;
-        private const int BaselineResultInsertBatchSize = 20000;
+        // Keep parameterized inserts comfortably below MySQL packet limits.
+        // The transaction still replaces the entire scenario atomically.
+        private const int BaselineResultInsertBatchSize = 500;
         private const int GeoFeatureInsertBatchSize = 10000;
         private const int BridgeReadCacheTtlSeconds = 180;
         // Bounded stripes avoid retaining a semaphore for every project forever.
         private static readonly SemaphoreSlim[] BaselineSaveGates = Enumerable.Range(0, 128)
+            .Select(_ => new SemaphoreSlim(1, 1)).ToArray();
+        private static readonly SemaphoreSlim[] OptimisedSaveGates = Enumerable.Range(0, 128)
             .Select(_ => new SemaphoreSlim(1, 1)).ToArray();
         private static readonly ConcurrentDictionary<string, DbContextOptions<ApplicationDbContext>> DbContextOptionsCache = new(StringComparer.OrdinalIgnoreCase);
         private static readonly ConcurrentDictionary<string, HashSet<string>> TableColumnCache = new(StringComparer.OrdinalIgnoreCase);
@@ -1989,6 +1993,41 @@ namespace SignalTracker.Services
         public async Task<int> SaveLtePredictionOptimisedResultsAsync(
             LtePredictionOptimisedBulkRequest request,
             CancellationToken cancellationToken = default
+        )
+        {
+            if (request.ProjectId <= 0)
+                throw new ArgumentException("ProjectId is required.", nameof(request));
+            var gate = OptimisedSaveGates[(int)((uint)request.ProjectId % (uint)OptimisedSaveGates.Length)];
+            await gate.WaitAsync(cancellationToken);
+            try
+            {
+                for (var attempt = 1; ; attempt++)
+                {
+                    try
+                    {
+                        return await SaveLtePredictionOptimisedAttemptAsync(request, cancellationToken);
+                    }
+                    catch (MySqlException ex) when (
+                        (ex.Number == 1205 || ex.Number == 1213) && attempt < 3 &&
+                        !cancellationToken.IsCancellationRequested)
+                    {
+                        // The failed attempt's transaction is disposed before retrying.
+                        _logger.LogWarning(ex,
+                            "Optimized save retry: project={ProjectId} job={JobId} attempt={Attempt} mysqlError={Error}",
+                            request.ProjectId, request.JobId, attempt, ex.Number);
+                        await Task.Delay(TimeSpan.FromSeconds(attempt), cancellationToken);
+                    }
+                }
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }
+
+        private async Task<int> SaveLtePredictionOptimisedAttemptAsync(
+            LtePredictionOptimisedBulkRequest request,
+            CancellationToken cancellationToken
         )
         {
             var rows = request.Rows ?? new List<LtePredictionOptimisedRow>();
