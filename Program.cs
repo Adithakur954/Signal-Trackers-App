@@ -615,6 +615,12 @@ internal class Program
         // ----------------------------------------------------
         // ROUTES
         // ----------------------------------------------------
+        app.MapGet("/ping", (HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return Results.Ok(new { status = "ok" });
+        }).AllowAnonymous();
+
         app.MapControllers();
 
         Console.WriteLine("Application started successfully");

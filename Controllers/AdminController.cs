@@ -6377,7 +6377,8 @@ if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
             [FromQuery] string? networkType,
             [FromQuery] DateTime? from,
             [FromQuery] DateTime? to,
-            [FromQuery] int? company_id = null) // <--- ADDED PARAMETER
+            [FromQuery] int? company_id = null,
+            [FromQuery] bool allTime = false)
         {
             // =========================================================
             // 1. SMART SECURITY: RESOLVE COMPANY ID
@@ -6390,9 +6391,8 @@ if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
                 return Unauthorized(new { Status = 0, Message = "Unauthorized. Invalid Company." });
             }
 
-            // Always bound this aggregation. Without explicit dates the previous
-            // SQL scanned all network-log history and regularly timed out.
-            var hasDateFilter = true;
+            // The overview requests historical bands; the chart defaults to 21 days.
+            var hasDateFilter = !allTime || from.HasValue || to.HasValue;
             var effectiveTo = to ?? DateTime.UtcNow;
             var effectiveFrom = from ?? effectiveTo.AddDays(-21);
             if (effectiveFrom > effectiveTo)
@@ -6407,8 +6407,8 @@ if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
             // =========================================================
             string opKey = operatorName ?? "ALL";
             string netKey = networkType ?? "ALL";
-            string fromKey = effectiveFrom.ToString("yyyyMMdd");
-            string toKey = effectiveTo.ToString("yyyyMMdd");
+            string fromKey = hasDateFilter ? effectiveFrom.ToString("yyyyMMdd") : "all";
+            string toKey = hasDateFilter ? effectiveTo.ToString("yyyyMMdd") : "all";
 
             var companyScope = await GetDashboardCompanyCacheScopeAsync(targetCompanyId, useUserScope ? currentUserId : 0);
             string cacheKey = $"BandDist:{GetCacheCountryScope()}:{companyScope}:{opKey}:{netKey}:{fromKey}:{toKey}";
