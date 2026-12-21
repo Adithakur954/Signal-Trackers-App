@@ -1867,6 +1867,13 @@ WHERE rn = 1";
         private static async Task<Dictionary<(string Site, string Cell), int?>> FetchPredictionPciAsync(
             DbConnection conn, int projectId, int? scenarioId)
         {
+            // site_prediction_optimized only holds the sectors a scenario edited, but the
+            // prediction covers every sector of the edited sites. The others keep their
+            // baseline PCI; without it the edited sector would take over their pixels.
+            var baselineLookup = scenarioId.HasValue
+                ? await FetchPredictionPciAsync(conn, projectId, null)
+                : null;
+
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = scenarioId.HasValue
                 ? @"SELECT COALESCE(NULLIF(TRIM(spo.site), ''), sp.site),
@@ -1897,6 +1904,11 @@ WHERE rn = 1";
                 AddPci((site, cell), pci.Value);
                 // Cell-only matches are usable when every matching row agrees on its PCI.
                 AddPci((string.Empty, cell), pci.Value);
+            }
+            if (baselineLookup != null)
+            {
+                foreach (var (key, pci) in baselineLookup)
+                    lookup.TryAdd(key, pci);
             }
             return lookup;
 
