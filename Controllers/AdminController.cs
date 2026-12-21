@@ -3161,6 +3161,78 @@ public async Task<IActionResult> OutdoorCount(
             public string? operator_name { get; set; }
         }
 
+        [HttpGet("GetSessionVideoTesting")]
+        public async Task<IActionResult> GetSessionVideoTesting(
+            [FromQuery] int sessionId,
+            [FromQuery] int? company_id = null)
+        {
+            if (sessionId <= 0)
+                return BadRequest(new { Status = 0, Message = "A valid sessionId is required." });
+
+            var targetCompanyId = GetTargetCompanyId(company_id);
+            var currentUserId = _userScope.GetCurrentUserId(User);
+            var useUserScope = UseCurrentUserScope(targetCompanyId, currentUserId);
+            if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
+                return Unauthorized(new { Status = 0, Message = "Unauthorized. Invalid Company." });
+
+            var ct = HttpContext.RequestAborted;
+            var conn = db.Database.GetDbConnection();
+            var shouldClose = conn.State != ConnectionState.Open;
+            try
+            {
+                if (shouldClose)
+                    await conn.OpenAsync(ct);
+
+                using var cmd = conn.CreateCommand();
+                var scope = useUserScope ? "AND s.user_id = @userId"
+                    : targetCompanyId > 0 ? "AND u.company_id = @companyId" : "";
+                cmd.CommandText = $@"
+                    SELECT CASE WHEN JSON_VALID(s.extra_json)
+                                THEN JSON_EXTRACT(s.extra_json, '$.video_summary')
+                                ELSE NULL END
+                    FROM tbl_session s
+                    JOIN tbl_user u ON u.id = s.user_id
+                    WHERE s.id = @sessionId {scope}";
+                cmd.Parameters.Add(new MySqlParameter("@sessionId", sessionId));
+                if (useUserScope)
+                    cmd.Parameters.Add(new MySqlParameter("@userId", currentUserId));
+                else if (targetCompanyId > 0)
+                    cmd.Parameters.Add(new MySqlParameter("@companyId", targetCompanyId));
+
+                using var reader = await cmd.ExecuteReaderAsync(ct);
+                if (!await reader.ReadAsync(ct))
+                    return NotFound(new { Status = 0, Message = "Session not found." });
+
+                JsonElement? summary = null;
+                if (!reader.IsDBNull(0))
+                {
+                    using var document = JsonDocument.Parse(reader.GetString(0));
+                    if (document.RootElement.ValueKind == JsonValueKind.Object)
+                        summary = document.RootElement.Clone();
+                }
+
+                return Ok(new
+                {
+                    Status = 1,
+                    Data = new
+                    {
+                        session_id = sessionId,
+                        has_video_test = summary.HasValue,
+                        video_summary = summary
+                    }
+                });
+            }
+            catch (MySqlException ex) when (ex.Number == 1054)
+            {
+                return StatusCode(503, new { Status = 0, Message = "Session video testing data is unavailable in this database." });
+            }
+            finally
+            {
+                if (shouldClose && conn.State == ConnectionState.Open)
+                    await conn.CloseAsync();
+            }
+        }
+
         [HttpGet("GetSessions")]
 public async Task<IActionResult> GetSessions(
     [FromQuery] int? company_id = null,
