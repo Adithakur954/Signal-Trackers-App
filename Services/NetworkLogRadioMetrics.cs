@@ -30,6 +30,7 @@ public static class NetworkLogRadioMetrics
         M("lte_dl_mcs", Kind.Mcs, "LTE DL MCS"), M("lte_ul_mcs", Kind.Mcs, "LTE UL MCS"),
         // A generic BLER category does not establish a direction or a numeric percentage.
         M("dl_bler", Kind.Bler, "DL BLER", "DL BLER (%)"),
+        M("ul_retx", Kind.Bler, "UL ReTx", "UL ReTx (%)"),
         M("ul_bler", Kind.Bler, "UL BLER", "UL BLER (%)"),
         M("nr_dl_bler", Kind.Bler, "NR DL BLER", "NR DL BLER (%)"),
         M("nr_ul_bler", Kind.Bler, "NR UL BLER", "NR UL BLER (%)"),

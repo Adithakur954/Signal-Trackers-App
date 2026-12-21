@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Globalization;
 using System.IO.Compression;
 using System.Security.Cryptography;
@@ -157,7 +156,7 @@ public sealed partial class RfPlanningStorage(IConfiguration configuration, IWeb
         }
         var layers = await ReadLayersAsync(entries, cancellationToken);
         if (layers.Count is 0 or > 32 || (job.TargetDatasetId.HasValue && layers.Count != 1))
-            throw new InvalidDataException("Upload 1–32 classified raster pairs. Updating a dataset requires exactly one pair.");
+            throw new InvalidDataException("Upload 1â€“32 classified raster pairs. Updating a dataset requires exactly one pair.");
         if (layers.Sum(layer => layer.Raster.Length) > 2 * MaxUploadBytes)
             throw new InvalidDataException("Classified grids exceed the total expanded size limit.");
 
@@ -190,7 +189,7 @@ public sealed partial class RfPlanningStorage(IConfiguration configuration, IWeb
                             await file.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
                         }
                     }
-                    var metadata = await RunRasterAsync(["import", sourcePath, PathFor(connection, rasterKey)], cancellationToken);
+                    var metadata = JsonSerializer.Serialize(ClutterRaster.Import(sourcePath, PathFor(connection, rasterKey)), JsonOptions);
                     var info = JsonSerializer.Deserialize<RasterInfo>(metadata, JsonOptions)
                         ?? throw new InvalidDataException("The raster has no usable geometry.");
                     var bounds = new Envelope(Math.Max(info.Bounds[0], -179.999999999), info.Bounds[2], info.Bounds[1], info.Bounds[3]);
@@ -315,42 +314,24 @@ public sealed partial class RfPlanningStorage(IConfiguration configuration, IWeb
 
     public async Task<byte[]> RenderAsync(MySqlConnection connection, object manifest, CancellationToken cancellationToken)
     {
-        var id = Guid.NewGuid().ToString("N");
-        var manifestPath = PathFor(connection, id + ".json");
-        var output = PathFor(connection, id + ".png");
         await _renderSlots.WaitAsync(cancellationToken);
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(manifestPath)!);
-            await File.WriteAllTextAsync(manifestPath, JsonSerializer.Serialize(manifest, JsonOptions), cancellationToken);
-            await RunRasterAsync(["tile", manifestPath, output], cancellationToken);
-            return await File.ReadAllBytesAsync(output, cancellationToken);
+            return ClutterRaster.Render(JsonSerializer.SerializeToElement(manifest, JsonOptions), cancellationToken);
         }
-        finally
-        {
-            TryDelete(manifestPath);
-            TryDelete(output);
-            _renderSlots.Release();
-        }
+        finally { _renderSlots.Release(); }
     }
 
     public async Task<JsonElement> GetStatisticsAsync(MySqlConnection connection, object manifest,
         CancellationToken cancellationToken)
     {
-        var manifestPath = PathFor(connection, Guid.NewGuid().ToString("N") + ".json");
         await _statisticsSlots.WaitAsync(cancellationToken);
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(manifestPath)!);
-            await File.WriteAllTextAsync(manifestPath, JsonSerializer.Serialize(manifest, JsonOptions), cancellationToken);
-            var output = await RunRasterAsync(["statistics", manifestPath], cancellationToken);
-            return JsonSerializer.Deserialize<JsonElement>(output, JsonOptions);
+            var statistics = ClutterRaster.Statistics(JsonSerializer.SerializeToElement(manifest, JsonOptions), cancellationToken);
+            return JsonSerializer.SerializeToElement(statistics, JsonOptions);
         }
-        finally
-        {
-            TryDelete(manifestPath);
-            _statisticsSlots.Release();
-        }
+        finally { _statisticsSlots.Release(); }
     }
 
     private void TryDelete(string path)
@@ -358,46 +339,6 @@ public sealed partial class RfPlanningStorage(IConfiguration configuration, IWeb
         try { File.Delete(path); }
         catch (IOException) { logger.LogWarning("RF planning temporary file cleanup failed."); }
         catch (UnauthorizedAccessException) { logger.LogWarning("RF planning temporary file cleanup failed."); }
-    }
-
-    private async Task<string> RunRasterAsync(string[] arguments, CancellationToken cancellationToken)
-    {
-        var script = Path.Combine(environment.ContentRootPath, "scripts", "rf_planning_rasters.py");
-        var startInfo = new ProcessStartInfo(configuration["RfPlanning:PythonExecutable"] ??
-            (OperatingSystem.IsWindows() ? "python" : "python3"))
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-        startInfo.ArgumentList.Add(script);
-        foreach (var argument in arguments)
-            startInfo.ArgumentList.Add(argument);
-        using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start the raster worker.");
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(arguments[0] == "import" ? TimeSpan.FromMinutes(15) : TimeSpan.FromSeconds(30));
-        var output = process.StandardOutput.ReadToEndAsync(deadline.Token);
-        var errors = process.StandardError.ReadToEndAsync(deadline.Token);
-        try
-        {
-            await process.WaitForExitAsync(deadline.Token);
-            if (process.ExitCode != 0)
-            {
-                var error = await errors;
-                logger.LogWarning("GDAL worker failed with exit code {ExitCode}: {Error}", process.ExitCode,
-                    error[..Math.Min(1000, error.Length)]);
-                throw new InvalidDataException("The raster worker could not process the classified grid.");
-            }
-            return await output;
-        }
-        catch (OperationCanceledException)
-        {
-            if (!process.HasExited)
-                process.Kill(entireProcessTree: true);
-            await process.WaitForExitAsync();
-            throw;
-        }
     }
 
     [GeneratedRegex(@"\A[0-9a-f]{32}\.(?:zip|grc|tif|json|png)\z", RegexOptions.CultureInvariant)]
