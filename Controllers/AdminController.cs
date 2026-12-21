@@ -3193,46 +3193,27 @@ public async Task<IActionResult> OutdoorCount(
 
             var ct = HttpContext.RequestAborted;
             var conn = db.Database.GetDbConnection();
-            var shouldClose = conn.State != ConnectionState.Open;
             try
             {
-                if (shouldClose)
-                    await conn.OpenAsync(ct);
+                var results = await ReadSessionVideoTestingAsync(conn, ids,
+                    targetCompanyId, useUserScope ? currentUserId : null, ct);
 
-                using var cmd = conn.CreateCommand();
-                var parameters = ids.Select((id, index) =>
+                // A global super admin may have copied session IDs from the other
+                // region. Respect explicit region requests and prefer the selected
+                // database whenever the same ID exists in both.
+                if (_userScope.IsSuperAdmin(User) && targetCompanyId == 0 &&
+                    results.Count < ids.Length && !HasExplicitVideoSessionRegion())
                 {
-                    var name = $"@session{index}";
-                    cmd.Parameters.Add(new MySqlParameter(name, id));
-                    return name;
-                }).ToArray();
-                var scope = useUserScope ? "AND s.user_id = @userId"
-                    : targetCompanyId > 0 ? "AND u.company_id = @companyId" : "";
-                cmd.CommandText = $@"
-                    SELECT s.id, CASE WHEN JSON_VALID(s.extra_json)
-                                THEN JSON_EXTRACT(s.extra_json, '$.video_summary')
-                                ELSE NULL END
-                    FROM tbl_session s
-                    JOIN tbl_user u ON u.id = s.user_id
-                    WHERE s.id IN ({string.Join(", ", parameters)}) {scope}";
-                if (useUserScope)
-                    cmd.Parameters.Add(new MySqlParameter("@userId", currentUserId));
-                else if (targetCompanyId > 0)
-                    cmd.Parameters.Add(new MySqlParameter("@companyId", targetCompanyId));
-
-                using var reader = await cmd.ExecuteReaderAsync(ct);
-                var results = new Dictionary<int, SessionVideoTestingResult>();
-                while (await reader.ReadAsync(ct))
-                {
-                    var id = reader.GetInt32(0);
-                    JsonElement? summary = null;
-                    if (!reader.IsDBNull(1))
+                    var alternate = GetAlternateVideoSessionConnection(conn.ConnectionString);
+                    if (!string.IsNullOrWhiteSpace(alternate))
                     {
-                        using var document = JsonDocument.Parse(reader.GetString(1));
-                        if (document.RootElement.ValueKind == JsonValueKind.Object)
-                            summary = document.RootElement.Clone();
+                        await using var alternateConnection = new MySqlConnection(alternate);
+                        var missingIds = ids.Where(id => !results.ContainsKey(id)).ToArray();
+                        var alternateResults = await ReadSessionVideoTestingAsync(alternateConnection,
+                            missingIds, 0, null, ct);
+                        foreach (var result in alternateResults)
+                            results.TryAdd(result.Key, result.Value);
                     }
-                    results[id] = new SessionVideoTestingResult(id, summary.HasValue, summary);
                 }
 
                 if (results.Count == 0)
@@ -3251,6 +3232,86 @@ public async Task<IActionResult> OutdoorCount(
             catch (MySqlException ex) when (ex.Number == 1054)
             {
                 return StatusCode(503, new { Status = 0, Message = "Session video testing data is unavailable in this database." });
+            }
+        }
+
+        private bool HasExplicitVideoSessionRegion()
+        {
+            return new[] { "country_code", "countryCode", "region" }
+                .Any(name => !string.IsNullOrWhiteSpace(Request.Query[name].ToString()))
+                || !string.IsNullOrWhiteSpace(Request.Headers["x-country-code"].ToString());
+        }
+
+        private string? GetAlternateVideoSessionConnection(string source)
+        {
+            static string Identity(string value)
+            {
+                var settings = new MySqlConnectionStringBuilder(value);
+                return $"{settings.Server.ToUpperInvariant()}:{settings.Port}/{settings.Database}";
+            }
+
+            var configuration = HttpContext.RequestServices.GetRequiredService<IConfiguration>();
+            var primary = configuration.GetConnectionString("MySqlConnection");
+            var secondary = configuration.GetConnectionString("MySqlConnection2");
+            if (string.IsNullOrWhiteSpace(primary) || string.IsNullOrWhiteSpace(secondary))
+                return null;
+
+            var sourceIdentity = Identity(source);
+            var primaryIdentity = Identity(primary);
+            var secondaryIdentity = Identity(secondary);
+            if (primaryIdentity == secondaryIdentity)
+                return null;
+
+            var alternate = sourceIdentity == primaryIdentity ? secondary
+                : sourceIdentity == secondaryIdentity ? primary : null;
+            return MySqlConnectionStringHelper.EnsureZeroDateTimeHandling(alternate);
+        }
+
+        private static async Task<Dictionary<int, SessionVideoTestingResult>> ReadSessionVideoTestingAsync(
+            DbConnection conn, int[] ids, int companyId, int? userId, CancellationToken ct)
+        {
+            var shouldClose = conn.State != ConnectionState.Open;
+            try
+            {
+                if (shouldClose)
+                    await conn.OpenAsync(ct);
+
+                using var cmd = conn.CreateCommand();
+                var parameters = ids.Select((id, index) =>
+                {
+                    var name = $"@session{index}";
+                    cmd.Parameters.Add(new MySqlParameter(name, id));
+                    return name;
+                }).ToArray();
+                var scope = userId.HasValue ? "AND s.user_id = @userId"
+                    : companyId > 0 ? "AND u.company_id = @companyId" : "";
+                cmd.CommandText = $@"
+                    SELECT s.id, CASE WHEN JSON_VALID(s.extra_json)
+                                THEN JSON_EXTRACT(s.extra_json, '$.video_summary')
+                                ELSE NULL END
+                    FROM tbl_session s
+                    JOIN tbl_user u ON u.id = s.user_id
+                    WHERE s.id IN ({string.Join(", ", parameters)}) {scope}";
+                if (userId.HasValue)
+                    cmd.Parameters.Add(new MySqlParameter("@userId", userId.Value));
+                else if (companyId > 0)
+                    cmd.Parameters.Add(new MySqlParameter("@companyId", companyId));
+
+                using var reader = await cmd.ExecuteReaderAsync(ct);
+                var results = new Dictionary<int, SessionVideoTestingResult>();
+                while (await reader.ReadAsync(ct))
+                {
+                    var id = reader.GetInt32(0);
+                    JsonElement? summary = null;
+                    if (!reader.IsDBNull(1))
+                    {
+                        using var document = JsonDocument.Parse(reader.GetString(1));
+                        if (document.RootElement.ValueKind == JsonValueKind.Object)
+                            summary = document.RootElement.Clone();
+                    }
+                    results[id] = new SessionVideoTestingResult(id, summary.HasValue, summary);
+                }
+                return results;
             }
             finally
             {
