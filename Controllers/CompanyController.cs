@@ -105,6 +105,7 @@ namespace SignalTracker.Controllers
                         where companyIds.Contains(lic.tbl_company_id)
                               && usr.company_id == comp.id
                               && usr.m_user_type_id == 2
+                              && usr.isactive != 2
                               && usr.email != null
                               && comp.email != null
                               && usr.email.ToLower() == comp.email.ToLower()
@@ -116,12 +117,14 @@ namespace SignalTracker.Controllers
                         company.total_used_licenses = usedLicenseCounts.TryGetValue(company.id, out var count)
                             ? count
                             : 0;
-                        company.admin_license_status = adminLicenses
+                        var adminLicense = adminLicenses
                             .Where(lic => lic.tbl_company_id == company.id)
                             .OrderByDescending(lic => lic.valid_till)
                             .ThenByDescending(lic => lic.id)
-                            .Select(lic => (int?)lic.status)
                             .FirstOrDefault();
+                        company.admin_license_status = adminLicense?.status;
+                        company.company_valid_till = adminLicense?.valid_till
+                            ?? NominalCompanyExpiry(company.created_on, company.license_validity_in_months);
                     }
                 }
 
@@ -197,6 +200,8 @@ namespace SignalTracker.Controllers
 
                 if (request.license_validity_in_months <= 0)
                     return BadRequest(new { Status = 0, Message = "License validity must be greater than zero months" });
+                if (request.license_validity_in_months > (DateTime.MaxValue.Year - DateTime.UtcNow.Year) * 12 + 12 - DateTime.UtcNow.Month)
+                    return BadRequest(new { Status = 0, Message = "License validity exceeds the supported date range" });
 
                 if (request.total_granted_licenses < 1)
                     return BadRequest(new { Status = 0, Message = "At least one granted license is required for the company admin" });
@@ -418,113 +423,259 @@ namespace SignalTracker.Controllers
 //  UPDATE EXISTING COMPANY (WITH LICENSE UPDATE SUPPORT)
 // ============================================================
 else
-{
-    var existingCompany = await _db.tbl_company.FindAsync(request.id);
-    if (existingCompany == null)
-        return NotFound(new { Status = 0, Message = "Company not found" });
-
-    var adminEmail = existingCompany.email?.Trim().ToLowerInvariant();
-    var adminUser = await _db.tbl_user.FirstOrDefaultAsync(u =>
-        u.company_id == existingCompany.id && u.m_user_type_id == 2 &&
-        u.email != null && u.email.ToLower() == adminEmail && u.isactive != 2);
-    if (adminUser == null)
-        return BadRequest(new { Status = 0, Message = "The default company admin user could not be found" });
-
-    var adminLicenses = await _db.tbl_company_user_license_issued
-        .Where(l => l.tbl_company_id == existingCompany.id && l.tbl_user_id == adminUser.id)
-        .ToListAsync();
-    var otherIssuedLicenseCount = await _db.tbl_company_user_license_issued
-        .CountAsync(l => l.tbl_company_id == existingCompany.id && l.tbl_user_id != adminUser.id && l.status != 2);
-    var resultingAdminLicenseCount = request.license_status == 2 ? 0 : Math.Max(adminLicenses.Count, 1);
-    if (request.total_granted_licenses < otherIssuedLicenseCount + resultingAdminLicenseCount)
-        return BadRequest(new { Status = 0, Message = "Granted license count must cover all issued, non-revoked licenses, including the default admin" });
-
-    var validityChanged = existingCompany.license_validity_in_months != request.license_validity_in_months;
-
-    // ==============================
-    // BASIC COMPANY DETAILS
-    // ==============================
-    existingCompany.company_name = request.company_name;
-    existingCompany.contact_person = request.contact_person;
-    existingCompany.mobile = request.mobile;
-    existingCompany.address = request.address;
-    existingCompany.pincode = request.pincode;
-    existingCompany.gst_id = request.gst_id;
-    existingCompany.country_code = request.country_code;
-    existingCompany.isd_code = request.isd_code;
-    existingCompany.ask_for_otp = request.ask_for_otp;
-    existingCompany.otp_phone_number = request.otp_phone_number;
-    existingCompany.blacklisted_phone_number = request.blacklisted_phone_number;
-    existingCompany.remarks = request.remarks;
-    existingCompany.license_validity_in_months = request.license_validity_in_months;
-    existingCompany.status = request.status;
-
-    // ==============================
-    // PASSWORD UPDATE (OPTIONAL)
-    // ==============================
-    if (!string.IsNullOrWhiteSpace(request.password))
-    {
-        var hashedPassword = PasswordSecurity.HashPassword(request.password.Trim());
-        existingCompany.password = hashedPassword;
-
-        // Keep the default company admin user in sync with company password
-        var adminUsers = await _db.tbl_user
-            .Where(u => u.company_id == existingCompany.id && u.m_user_type_id == 2)
-            .ToListAsync();
-
-        foreach (var u in adminUsers)
-        {
-            u.password = hashedPassword;
-        }
-
-        await UpdatePrimaryLoginUsersForCompanyPasswordAsync(existingCompany, hashedPassword);
-    }
-
-    // ==============================
-    //  LICENSE UPDATE LOGIC
-    // ==============================
-
-    existingCompany.total_granted_licenses = request.total_granted_licenses;
-
-    // 2ï¸ Update total used licenses
-    existingCompany.total_used_licenses = otherIssuedLicenseCount + resultingAdminLicenseCount;
-
-    if (adminLicenses.Count == 0)
-    {
-        _db.tbl_company_user_license_issued.Add(new tbl_company_user_license_issued
-        {
-            tbl_company_id = existingCompany.id,
-            tbl_user_id = adminUser.id,
-            license_code = $"LIC-{existingCompany.id}-{adminUser.id}-{Guid.NewGuid():N}"[..24].ToUpperInvariant(),
-            valid_till = DateTime.UtcNow.AddMonths(request.license_validity_in_months),
-            created_on = DateTime.UtcNow,
-            status = request.license_status.Value
-        });
-    }
-    else
-    {
-        foreach (var adminLicense in adminLicenses)
-        {
-            adminLicense.status = request.license_status.Value;
-            if (validityChanged || (request.license_status == 1 && adminLicense.valid_till.Date < DateTime.UtcNow.Date))
-                adminLicense.valid_till = DateTime.UtcNow.AddMonths(request.license_validity_in_months);
-        }
-    }
-
-    _db.tbl_company.Update(existingCompany);
-    await _db.SaveChangesAsync();
-
-    return Ok(new
-    {
-        Status = 1,
-        Message = "Company and License details updated successfully"
-    });
-} }
+                {
+                    return await UpdateExistingCompanyAsync(request);
+                }
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                return BadRequest(new { Status = 0, Message = "The requested validity produces an unsupported license expiry date." });
+            }
             catch (Exception)
             {
                 return StatusCode(500, new { Status = 0, Message = "An internal server error occurred." });
             }
         }
+        private async Task<IActionResult> UpdateExistingCompanyAsync(SaveCompanyRequest request)
+        {
+            var ct = HttpContext.RequestAborted;
+            var now = DateTime.UtcNow;
+            var strategy = _db.Database.CreateExecutionStrategy();
+            var result = await strategy.ExecuteAsync(async () =>
+            {
+                _db.ChangeTracker.Clear();
+                await using var tx = await _db.Database.BeginTransactionAsync(ct);
+                var company = await LockCompanyAsync(_db, request.id!.Value, ct);
+                if (company == null)
+                    return (Error: (IActionResult?)NotFound(new { Status = 0, Message = "Company not found" }), Mirror: (CompanyLicenseMirror?)null);
+
+                var admin = await FindDefaultAdminAsync(_db, company, ct);
+                var licenses = await LoadCurrentCompanyLicensesAsync(_db, company.id, ct);
+                var adminLicenses = licenses.Where(l => l.tbl_user_id == admin?.id).ToList();
+                var otherIssuedCount = licenses.Count(l => l.tbl_user_id != admin?.id && l.status != 2);
+                var resultingAdminCount = admin == null || request.license_status == 2 ? 0 : Math.Max(adminLicenses.Count, 1);
+                if (request.total_granted_licenses < otherIssuedCount + resultingAdminCount)
+                    return (Error: (IActionResult?)BadRequest(new { Status = 0, Message = "Granted license count must cover all issued, non-revoked licenses, including the default admin" }), Mirror: (CompanyLicenseMirror?)null);
+
+                var isTaiwan = RegionAccess.Normalize(company.country_code) == "TW"
+                    || RegionAccess.Normalize(request.country_code) == "TW";
+                var mirrorCode = company.company_code;
+                var mirrorEmail = company.email;
+
+                company.company_name = request.company_name;
+                company.contact_person = request.contact_person;
+                company.mobile = request.mobile;
+                company.address = request.address;
+                company.pincode = request.pincode;
+                company.gst_id = request.gst_id;
+                company.country_code = request.country_code;
+                company.isd_code = request.isd_code;
+                company.ask_for_otp = request.ask_for_otp;
+                company.otp_phone_number = request.otp_phone_number;
+                company.blacklisted_phone_number = request.blacklisted_phone_number;
+                company.remarks = request.remarks;
+                company.status = request.status;
+
+                if (!string.IsNullOrWhiteSpace(request.password))
+                {
+                    var hashedPassword = PasswordSecurity.HashPassword(request.password.Trim());
+                    company.password = hashedPassword;
+                    var adminUsers = await _db.tbl_user
+                        .Where(u => u.company_id == company.id && u.m_user_type_id == 2)
+                        .ToListAsync(ct);
+                    foreach (var user in adminUsers)
+                        user.password = hashedPassword;
+                    await UpdatePrimaryLoginUsersForCompanyPasswordAsync(company, hashedPassword);
+                }
+
+                var expiry = ApplyCompanyLicenseValidity(_db, company, licenses, admin?.id,
+                    request.license_validity_in_months, request.license_status!.Value, now);
+                company.total_granted_licenses = request.total_granted_licenses;
+                company.total_used_licenses = otherIssuedCount + resultingAdminCount;
+                await _db.SaveChangesAsync(ct);
+                await tx.CommitAsync(ct);
+
+                return (Error: (IActionResult?)null, Mirror: isTaiwan
+                    ? new CompanyLicenseMirror(mirrorCode, mirrorEmail, expiry) : null);
+            });
+
+            if (result.Error != null)
+                return result.Error;
+
+            if (result.Mirror != null)
+            {
+                try
+                {
+                    await SyncCompanyLicenseMirrorAsync(result.Mirror, request, now, ct);
+                }
+                catch (Exception)
+                {
+                    // The selected database committed successfully. Repeating the same
+                    // request applies only the outstanding revision in the other DB.
+                    return StatusCode(503, new
+                    {
+                        Status = 0,
+                        Message = "Company licenses were saved in the selected database but synchronization failed. Retry the same update."
+                    });
+                }
+            }
+
+            return Ok(new { Status = 1, Message = "Company and License details updated successfully" });
+        }
+
+        private sealed record CompanyLicenseMirror(string? Code, string? Email, DateTime? AdminExpiry);
+
+        private static async Task<tbl_company?> LockCompanyAsync(ApplicationDbContext db, int companyId, CancellationToken ct)
+        {
+            var rows = await db.tbl_company
+                .FromSqlInterpolated($"SELECT * FROM tbl_company WHERE id = {companyId} FOR UPDATE")
+                .ToListAsync(ct);
+            return rows.SingleOrDefault();
+        }
+
+        private static Task<tbl_user?> FindDefaultAdminAsync(ApplicationDbContext db, tbl_company company, CancellationToken ct)
+        {
+            var email = company.email?.Trim().ToLowerInvariant();
+            return db.tbl_user.FirstOrDefaultAsync(u =>
+                u.company_id == company.id && u.m_user_type_id == 2 &&
+                u.email != null && u.email.Trim().ToLower() == email && u.isactive != 2, ct);
+        }
+
+        private static Task<List<tbl_company_user_license_issued>> LoadCurrentCompanyLicensesAsync(
+            ApplicationDbContext db, int companyId, CancellationToken ct)
+        {
+            return (from license in db.tbl_company_user_license_issued
+                    join user in db.tbl_user on license.tbl_user_id equals user.id
+                    where license.tbl_company_id == companyId && user.company_id == companyId && user.isactive != 2
+                    select license).ToListAsync(ct);
+        }
+
+        internal static DateTime ChangeLicenseExpiry(DateTime currentExpiry, DateTime issuedOn,
+            int? previousMonths, int newMonths)
+        {
+            return previousMonths is > 0
+                ? currentExpiry.AddMonths(newMonths - previousMonths.Value)
+                : issuedOn.AddMonths(newMonths);
+        }
+
+        private static DateTime? NominalCompanyExpiry(DateTime? createdOn, int? validityMonths)
+        {
+            if (!createdOn.HasValue || validityMonths is not > 0)
+                return null;
+            try { return createdOn.Value.AddMonths(validityMonths.Value); }
+            catch (ArgumentOutOfRangeException) { return null; }
+        }
+
+        private static DateTime? ApplyCompanyLicenseValidity(ApplicationDbContext db, tbl_company company,
+            List<tbl_company_user_license_issued> licenses, int? adminUserId,
+            int validityMonths, int adminStatus, DateTime now, DateTime? mirroredAdminExpiry = null)
+        {
+            var previousMonths = company.license_validity_in_months;
+            var validityChanged = previousMonths != validityMonths;
+            var admins = licenses.Where(l => l.tbl_user_id == adminUserId).ToList();
+            if (validityChanged)
+            {
+                foreach (var license in licenses.Where(l => l.tbl_user_id != adminUserId && l.status != 2))
+                    license.valid_till = ChangeLicenseExpiry(license.valid_till, license.created_on, previousMonths, validityMonths);
+            }
+
+            company.license_validity_in_months = validityMonths;
+            if (!adminUserId.HasValue)
+                return null;
+
+            if (admins.Count == 0)
+            {
+                var adminLicense = new tbl_company_user_license_issued
+                {
+                    tbl_company_id = company.id,
+                    tbl_user_id = adminUserId.Value,
+                    license_code = $"LIC-{company.id}-{adminUserId.Value}-{Guid.NewGuid():N}"[..24].ToUpperInvariant(),
+                    valid_till = mirroredAdminExpiry ?? now.AddMonths(validityMonths),
+                    created_on = now,
+                    status = adminStatus
+                };
+                db.tbl_company_user_license_issued.Add(adminLicense);
+                admins.Add(adminLicense);
+            }
+            else
+            {
+                foreach (var license in admins)
+                {
+                    license.status = adminStatus;
+                    if (mirroredAdminExpiry.HasValue)
+                        license.valid_till = mirroredAdminExpiry.Value;
+                    else if (adminStatus == 1 && license.valid_till.Date < now.Date)
+                        license.valid_till = now.AddMonths(validityMonths);
+                    else if (validityChanged && adminStatus != 2)
+                        license.valid_till = ChangeLicenseExpiry(license.valid_till, license.created_on, previousMonths, validityMonths);
+                }
+            }
+
+            return admins.Max(l => l.valid_till);
+        }
+
+        private static bool IsSameDatabase(string? first, string? second)
+        {
+            if (string.IsNullOrWhiteSpace(first) || string.IsNullOrWhiteSpace(second))
+                return false;
+            var a = new MySqlConnector.MySqlConnectionStringBuilder(first);
+            var b = new MySqlConnector.MySqlConnectionStringBuilder(second);
+            return string.Equals(a.Server, b.Server, StringComparison.OrdinalIgnoreCase)
+                && a.Port == b.Port && a.Database == b.Database;
+        }
+
+        private async Task SyncCompanyLicenseMirrorAsync(CompanyLicenseMirror mirror, SaveCompanyRequest request,
+            DateTime now, CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(mirror.Code) || string.IsNullOrWhiteSpace(mirror.Email))
+                return;
+
+            var primary = _configuration.GetConnectionString("MySqlConnection");
+            var secondary = _configuration.GetConnectionString("MySqlConnection2");
+            var source = _db.Database.GetConnectionString();
+            var target = IsSameDatabase(source, secondary) ? primary : secondary;
+            target = MySqlConnectionStringHelper.EnsureZeroDateTimeHandling(target);
+            if (string.IsNullOrWhiteSpace(target))
+                throw new InvalidOperationException("The linked company database is not configured.");
+            if (IsSameDatabase(source, target))
+                return;
+
+            var options = new DbContextOptionsBuilder<ApplicationDbContext>();
+            options.UseMySql(target, new MySqlServerVersion(new Version(8, 0, 29)),
+                mysql => mysql.EnableRetryOnFailure(3, TimeSpan.FromSeconds(5), null));
+            await using var db = new ApplicationDbContext(options.Options);
+            var strategy = db.Database.CreateExecutionStrategy();
+            await strategy.ExecuteAsync(async () =>
+            {
+                db.ChangeTracker.Clear();
+                await using var tx = await db.Database.BeginTransactionAsync(ct);
+                var email = mirror.Email.Trim().ToLowerInvariant();
+                var candidateId = await db.tbl_company.AsNoTracking()
+                    .Where(c => c.company_code == mirror.Code && c.email != null &&
+                        c.email.Trim().ToLower() == email && c.country_code == "TW")
+                    .Select(c => (int?)c.id).SingleOrDefaultAsync(ct);
+                if (!candidateId.HasValue)
+                    return;
+
+                var company = await LockCompanyAsync(db, candidateId.Value, ct);
+                if (company == null || company.company_code != mirror.Code ||
+                    !string.Equals(company.email?.Trim(), mirror.Email.Trim(), StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Linked company identity changed during the update.");
+
+                var admin = await FindDefaultAdminAsync(db, company, ct);
+                var licenses = await LoadCurrentCompanyLicensesAsync(db, company.id, ct);
+                var otherIssuedCount = licenses.Count(l => l.tbl_user_id != admin?.id && l.status != 2);
+                var resultingAdminCount = admin == null || request.license_status == 2
+                    ? 0 : Math.Max(licenses.Count(l => l.tbl_user_id == admin.id), 1);
+                ApplyCompanyLicenseValidity(db, company, licenses, admin?.id,
+                    request.license_validity_in_months, request.license_status!.Value, now, mirror.AdminExpiry);
+                company.total_used_licenses = otherIssuedCount + resultingAdminCount;
+
+                await db.SaveChangesAsync(ct);
+                await tx.CommitAsync(ct);
+            });
+        }
+
         // Delete Company 
         // ======================================================
 // 5ï¸ DELETE COMPANY (SOFT DELETE)
@@ -812,17 +963,27 @@ public async Task<IActionResult> GetUsedLicenses(
 
         var licenseIds = data.Select(x => x.license_id).ToList();
         var featuresByLicenseId = await _licenseFeatureService.GetFeaturesForLicenseIdsAsync(licenseIds);
+        var companyIds = data.Select(x => x.company_id).Distinct().ToList();
+        var adminExpiryByCompany = await (
+            from lic in _db.tbl_company_user_license_issued.AsNoTracking()
+            join usr in _db.tbl_user.AsNoTracking() on lic.tbl_user_id equals usr.id
+            join comp in _db.tbl_company.AsNoTracking() on lic.tbl_company_id equals comp.id
+            where companyIds.Contains(comp.id) && usr.company_id == comp.id &&
+                usr.m_user_type_id == 2 && usr.isactive != 2 &&
+                usr.email != null && comp.email != null &&
+                usr.email.Trim().ToLower() == comp.email.Trim().ToLower()
+            group lic by comp.id into g
+            select new { CompanyId = g.Key, ValidTill = g.Max(l => l.valid_till) })
+            .ToDictionaryAsync(x => x.CompanyId, x => x.ValidTill);
 
         var enriched = data.Select(x =>
         {
             var features = featuresByLicenseId.TryGetValue(x.license_id, out var vals)
                 ? vals
                 : new List<string>();
-            DateTime? companyValidTill = null;
-            if (x.company_created_on.HasValue && x.company_license_validity_in_months.HasValue && x.company_license_validity_in_months.Value > 0)
-            {
-                companyValidTill = x.company_created_on.Value.AddMonths(x.company_license_validity_in_months.Value);
-            }
+            DateTime? companyValidTill = adminExpiryByCompany.TryGetValue(x.company_id, out var validTill)
+                ? validTill
+                : NominalCompanyExpiry(x.company_created_on, x.company_license_validity_in_months);
             return new
             {
                 x.license_id,
