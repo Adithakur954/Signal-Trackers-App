@@ -3163,11 +3163,27 @@ public async Task<IActionResult> OutdoorCount(
 
         [HttpGet("GetSessionVideoTesting")]
         public async Task<IActionResult> GetSessionVideoTesting(
-            [FromQuery] int sessionId,
+            [FromQuery] string? sessionId = null,
+            [FromQuery] string[]? sessionIds = null,
             [FromQuery] int? company_id = null)
         {
-            if (sessionId <= 0)
-                return BadRequest(new { Status = 0, Message = "A valid sessionId is required." });
+            var tokens = new[] { sessionId }.Concat(sessionIds ?? Array.Empty<string>())
+                .Where(value => !string.IsNullOrWhiteSpace(value))
+                .SelectMany(value => value!.Split(new[] { ',', ';', '|' },
+                    StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                .ToArray();
+            var requested = new List<int>(tokens.Length);
+            foreach (var token in tokens)
+            {
+                if (!int.TryParse(token, NumberStyles.Integer, CultureInfo.InvariantCulture, out var id) || id <= 0)
+                    return BadRequest(new { Status = 0, Message = "Session IDs must be positive integers." });
+                requested.Add(id);
+            }
+            var ids = requested.Distinct().ToArray();
+            if (ids.Length == 0)
+                return BadRequest(new { Status = 0, Message = "A valid sessionId or sessionIds is required." });
+
+            var singleResponse = (sessionIds == null || sessionIds.Length == 0) && tokens.Length == 1;
 
             var targetCompanyId = GetTargetCompanyId(company_id);
             var currentUserId = _userScope.GetCurrentUserId(User);
@@ -3184,42 +3200,52 @@ public async Task<IActionResult> OutdoorCount(
                     await conn.OpenAsync(ct);
 
                 using var cmd = conn.CreateCommand();
+                var parameters = ids.Select((id, index) =>
+                {
+                    var name = $"@session{index}";
+                    cmd.Parameters.Add(new MySqlParameter(name, id));
+                    return name;
+                }).ToArray();
                 var scope = useUserScope ? "AND s.user_id = @userId"
                     : targetCompanyId > 0 ? "AND u.company_id = @companyId" : "";
                 cmd.CommandText = $@"
-                    SELECT CASE WHEN JSON_VALID(s.extra_json)
+                    SELECT s.id, CASE WHEN JSON_VALID(s.extra_json)
                                 THEN JSON_EXTRACT(s.extra_json, '$.video_summary')
                                 ELSE NULL END
                     FROM tbl_session s
                     JOIN tbl_user u ON u.id = s.user_id
-                    WHERE s.id = @sessionId {scope}";
-                cmd.Parameters.Add(new MySqlParameter("@sessionId", sessionId));
+                    WHERE s.id IN ({string.Join(", ", parameters)}) {scope}";
                 if (useUserScope)
                     cmd.Parameters.Add(new MySqlParameter("@userId", currentUserId));
                 else if (targetCompanyId > 0)
                     cmd.Parameters.Add(new MySqlParameter("@companyId", targetCompanyId));
 
                 using var reader = await cmd.ExecuteReaderAsync(ct);
-                if (!await reader.ReadAsync(ct))
+                var results = new Dictionary<int, SessionVideoTestingResult>();
+                while (await reader.ReadAsync(ct))
+                {
+                    var id = reader.GetInt32(0);
+                    JsonElement? summary = null;
+                    if (!reader.IsDBNull(1))
+                    {
+                        using var document = JsonDocument.Parse(reader.GetString(1));
+                        if (document.RootElement.ValueKind == JsonValueKind.Object)
+                            summary = document.RootElement.Clone();
+                    }
+                    results[id] = new SessionVideoTestingResult(id, summary.HasValue, summary);
+                }
+
+                if (results.Count == 0)
                     return NotFound(new { Status = 0, Message = "Session not found." });
 
-                JsonElement? summary = null;
-                if (!reader.IsDBNull(0))
-                {
-                    using var document = JsonDocument.Parse(reader.GetString(0));
-                    if (document.RootElement.ValueKind == JsonValueKind.Object)
-                        summary = document.RootElement.Clone();
-                }
+                if (singleResponse)
+                    return Ok(new { Status = 1, Data = results[ids[0]] });
 
                 return Ok(new
                 {
                     Status = 1,
-                    Data = new
-                    {
-                        session_id = sessionId,
-                        has_video_test = summary.HasValue,
-                        video_summary = summary
-                    }
+                    Data = ids.Where(results.ContainsKey).Select(id => results[id]).ToArray(),
+                    unavailable_session_ids = ids.Where(id => !results.ContainsKey(id)).ToArray()
                 });
             }
             catch (MySqlException ex) when (ex.Number == 1054)
@@ -3232,6 +3258,9 @@ public async Task<IActionResult> OutdoorCount(
                     await conn.CloseAsync();
             }
         }
+
+        private sealed record SessionVideoTestingResult(
+            int session_id, bool has_video_test, JsonElement? video_summary);
 
         [HttpGet("GetSessions")]
 public async Task<IActionResult> GetSessions(
