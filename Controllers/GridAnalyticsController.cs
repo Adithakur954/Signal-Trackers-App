@@ -854,11 +854,7 @@ namespace SignalTracker.Controllers
                 var conn = _db.Database.GetDbConnection();
                 await conn.OpenAsync();
                 var normalizedVersion = (version ?? "original").Trim().ToLowerInvariant();
-                var isScenarioGridVersion =
-                    normalizedVersion == "updated" ||
-                    normalizedVersion == "optimized" ||
-                    normalizedVersion == "optimised" ||
-                    normalizedVersion == "delta";
+                var isScenarioGridVersion = IsScenarioGridVersion(normalizedVersion);
                 var effectiveScenarioId = isScenarioGridVersion
                     ? await ResolveScenarioIdAsync(conn, projectId, scenario_id)
                     : null;
@@ -1014,12 +1010,14 @@ namespace SignalTracker.Controllers
 
         // =====================================================================
         // GET api/GridAnalytics/GetCoverageOptimizationSummary
-        // Project-level summary from site_prediction vs site_prediction_optimized
+        // Site configuration summary from site_prediction vs site_prediction_optimized
         // =====================================================================
         [HttpGet("GetCoverageOptimizationSummary")]
         public async Task<IActionResult> GetCoverageOptimizationSummary(
             [FromQuery] int projectId,
-            [FromQuery] int? company_id = null)
+            [FromQuery] int? company_id = null,
+            [FromQuery] string? version = null,
+            [FromQuery] int? scenario_id = null)
         {
             if (!await CanUseGridFeatureAsync())
                 return StatusCode(403, new { Status = 0, Message = "Feature disabled in license: grid_fetch", Code = "FEATURE_NOT_ENABLED" });
@@ -1096,10 +1094,22 @@ namespace SignalTracker.Controllers
                         });
                     }
 
+                    var effectiveScenarioId = IsScenarioGridVersion(version) || scenario_id > 0
+                        ? await ResolveScenarioIdAsync(conn, projectId, scenario_id)
+                        : null;
+                    var scenarioFilter = "";
+                    if (effectiveScenarioId.HasValue)
+                    {
+                        var optimizedColumns = await GetTableColumnSetAsync(conn, "site_prediction_optimized");
+                        scenarioFilter = optimizedColumns.Contains("scenario") ? " AND o.scenario = @sid" : " AND 1 = 0";
+                    }
+
                     await using (var cmdOptCount = conn.CreateCommand())
                     {
-                        cmdOptCount.CommandText = "SELECT COUNT(1) FROM site_prediction_optimized WHERE tbl_project_id = @pid;";
+                        cmdOptCount.CommandText = $"SELECT COUNT(1) FROM site_prediction_optimized o WHERE o.tbl_project_id = @pid{scenarioFilter};";
                         AddParam(cmdOptCount, "@pid", projectId);
+                        if (effectiveScenarioId.HasValue)
+                            AddParam(cmdOptCount, "@sid", effectiveScenarioId.Value);
                         optimizedTotalRows = Convert.ToInt32(await cmdOptCount.ExecuteScalarAsync() ?? 0);
                     }
 
@@ -1121,11 +1131,11 @@ namespace SignalTracker.Controllers
 
                     int matchedOptimizedRows = 0;
                     int changedRowCount = 0;
-                    var changedSectorKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var changedSectorKeys = new HashSet<(string Site, string Sector, string CellFallback)>();
                     var changedSectorDetails = new List<CoverageChangedSectorDetail>();
 
                     await using var cmdCompare = conn.CreateCommand();
-                    cmdCompare.CommandText = @"
+                    cmdCompare.CommandText = $@"
                         SELECT
                             sp.id AS baseline_id,
                             sp.site AS baseline_site,
@@ -1180,7 +1190,7 @@ namespace SignalTracker.Controllers
                             ON spo.id = (
                                 SELECT o.id
                                 FROM site_prediction_optimized o
-                                WHERE o.tbl_project_id = sp.tbl_project_id
+                                WHERE o.tbl_project_id = sp.tbl_project_id{scenarioFilter}
                                   AND (
                                     o.site_prediction_id = sp.id
                                     OR (
@@ -1217,6 +1227,8 @@ namespace SignalTracker.Controllers
                         WHERE sp.tbl_project_id = @pid
                         ORDER BY sp.id DESC;";
                     AddParam(cmdCompare, "@pid", projectId);
+                    if (effectiveScenarioId.HasValue)
+                        AddParam(cmdCompare, "@sid", effectiveScenarioId.Value);
 
                     await using (var reader = await cmdCompare.ExecuteReaderAsync())
                     {
@@ -1246,11 +1258,10 @@ namespace SignalTracker.Controllers
                             var site = Convert.ToString(ReadReaderValue(reader, "optimized_site") ?? ReadReaderValue(reader, "baseline_site")) ?? "";
                             var sector = Convert.ToString(ReadReaderValue(reader, "optimized_sector") ?? ReadReaderValue(reader, "baseline_sector")) ?? "";
                             var cellId = Convert.ToString(ReadReaderValue(reader, "optimized_cell_id") ?? ReadReaderValue(reader, "baseline_cell_id")) ?? "";
-                            var key = $"{site}|{sector}|{cellId}";
-                            if (!string.IsNullOrWhiteSpace(site) || !string.IsNullOrWhiteSpace(sector) || !string.IsNullOrWhiteSpace(cellId))
-                            {
-                                changedSectorKeys.Add(key);
-                            }
+                            var sectorKey = NormalizeComparableKey(sector);
+                            var cellFallback = sectorKey.Length == 0 ? NormalizeComparableKey(cellId) : string.Empty;
+                            if (sectorKey.Length > 0 || cellFallback.Length > 0)
+                                changedSectorKeys.Add((NormalizeComparableKey(site), sectorKey, cellFallback));
 
                             if (changedSectorDetails.Count < 250)
                             {
@@ -1620,6 +1631,9 @@ namespace SignalTracker.Controllers
             }
             return columns;
         }
+
+        private static bool IsScenarioGridVersion(string? version) =>
+            version?.Trim().ToLowerInvariant() is "updated" or "optimized" or "optimised" or "delta";
 
         private async Task<int?> ResolveScenarioIdAsync(DbConnection conn, int projectId, int? scenarioId)
         {
