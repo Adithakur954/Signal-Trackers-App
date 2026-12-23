@@ -628,13 +628,10 @@ namespace SignalTracker.Controllers
 
 
 
-        // NOTE: header group allows underscores too, so files like
-        // "5356_DL_THPT.png", "5356_LTE_BLER.png", "5356_VOLTE_CALL.png",
-        // "5356_NODEB_ID.png" etc. are matched correctly (previously only
-        // single-word headers like RSRP/RSRQ/SINR/EARFCN matched, which is why
-        // some Map View pages were missing their images).
+        // TW exports add a region marker before the metric, while metric names
+        // themselves can contain underscores (for example DL_THPT).
         private static readonly Regex ImageNamePattern =
-            new(@"(?:^|[\\/])(\d+)_([A-Za-z0-9_]+)\.(png|jpg|jpeg)$", RegexOptions.IgnoreCase);
+            new(@"(?:^|[\\/])(\d+)_(?:tw_)?([A-Za-z0-9_]+)\.(png|jpg|jpeg)$", RegexOptions.IgnoreCase);
 
         // ---------------------------------------------------------------
         // Image extraction: matches files like "5356_RSRP.png" inside the zip

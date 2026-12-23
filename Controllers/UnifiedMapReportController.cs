@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using SignalTracker.Helper;
 using SignalTracker.Models;
+using SignalTracker.Security;
 using SixLabors.ImageSharp;
 using SixLabors.ImageSharp.Formats.Jpeg;
 using SixLabors.ImageSharp.PixelFormats;
@@ -102,10 +103,11 @@ namespace SignalTracker.Controllers
         private async Task<Dictionary<string, ReportLogo>> FetchMapImagesAsync(long sessionId)
         {
             var headers = new[] { "BAND", "RSRP", "RSRQ", "SINR", "DL_THPT", "UL_THPT", "EARFCN", "LTE_BLER","PCI", "NODEB_ID", "VOLTE_CALL","CI", "PUSCH_TX" };
+            var regionMarker = ResolveImageRegion() == "TW" ? "_tw" : "";
 
             var downloadTasks = headers.Select(async header =>
             {
-                var url = $"https://apistracer.vinfocom.co.in/uploaded_images/{sessionId}_{header}.png";
+                var url = $"https://apistracer.vinfocom.co.in/uploaded_images/{sessionId}{regionMarker}_{header}.png";
                 try
                 {
                     var response = await _httpClient.GetAsync(url);
@@ -150,6 +152,27 @@ namespace SignalTracker.Controllers
             }
 
             return images;
+        }
+
+        private string? ResolveImageRegion()
+        {
+            var context = HttpContext;
+            if (context.User.Identity?.IsAuthenticated == true && !ResourceAccess.IsSuperAdmin(context.User))
+                return RegionAccess.Normalize(context.User.FindFirst("country_code")?.Value);
+
+            string? country = null;
+            foreach (var key in new[] { "country_code", "countryCode", "region" })
+            {
+                if (context.Request.Query.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value.ToString()))
+                {
+                    country = value.ToString();
+                    break;
+                }
+            }
+            if (string.IsNullOrWhiteSpace(country)) country = context.Request.Headers["x-country-code"].ToString();
+            if (string.IsNullOrWhiteSpace(country)) country = context.User.FindFirst("country_code")?.Value;
+            if (string.IsNullOrWhiteSpace(country) && context.Session != null) country = context.Session.GetString("country_code");
+            return RegionAccess.Normalize(country);
         }
 
         private async Task<ReportThresholdConfig?> GetSessionNotesThresholdConfigAsync(List<int> sessionIds)
