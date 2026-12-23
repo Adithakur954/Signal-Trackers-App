@@ -78,6 +78,13 @@ namespace SignalTracker.Services.ZipImport
                 using var zipStream = new FileStream(tempZipPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 128, useAsync: true);
                 using var archive = new ZipArchive(zipStream, ZipArchiveMode.Read, leaveOpen: false);
 
+                var offlineRadioMetrics = new NetworkLogOfflineRadioMetrics();
+                foreach (var payload in archive.Entries.Where(entry => NetworkLogOfflineRadioMetrics.IsPayloadFile(entry.Name)))
+                {
+                    using var payloadReader = new StreamReader(payload.Open());
+                    offlineRadioMetrics.Read(payloadReader, cancellationToken);
+                }
+
                 foreach (var entry in archive.Entries)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -111,7 +118,7 @@ namespace SignalTracker.Services.ZipImport
                         else if (isNetworkLogEntry)
                         {
                             await ProcessNetworkLogEntryAsync(
-                                entry,
+                                entry, offlineRadioMetrics,
                                 targetSessionId,
                                 userId,
                                 companyId,
@@ -155,7 +162,8 @@ namespace SignalTracker.Services.ZipImport
                 await UpdateSessionBoundsAsync(targetSessionId, bounds, cancellationToken);
                 AddSubSessionWarnings(summary);
 
-                summary.Success = summary.Errors.Count == 0 || summary.NetworkLogInserted > 0 || summary.NetworkNeighbourInserted > 0 || summary.SubSessionInserted > 0;
+                summary.Success = summary.Errors.Count == 0 || summary.NetworkLogInserted > 0 || summary.NetworkLogBlerUpdated > 0 || summary.NetworkLogUlRetxUpdated > 0
+                    || summary.NetworkNeighbourInserted > 0 || summary.SubSessionInserted > 0;
                 return summary;
             }
             finally
@@ -220,7 +228,7 @@ namespace SignalTracker.Services.ZipImport
         }
 
         private async Task ProcessNetworkLogEntryAsync(
-            ZipArchiveEntry entry,
+            ZipArchiveEntry entry, NetworkLogOfflineRadioMetrics offlineRadioMetrics,
             int sessionId,
             int userId,
             int companyId,
@@ -264,6 +272,8 @@ namespace SignalTracker.Services.ZipImport
                 }
 
                 var log = BuildNetworkLog(csv, headerMap, sessionId, companyId, timestamp, lat.Value, lon.Value);
+                if (!IsPrimaryNo(log.primary))
+                    offlineRadioMetrics.Apply(log);
                 mergeBounds(new SessionBounds(timestamp, lat.Value, lon.Value));
 
                 var csPayload = GetField(csv, headerMap, "CS");
@@ -756,9 +766,10 @@ namespace SignalTracker.Services.ZipImport
 
             var existing = await LoadExistingNetworkKeysAsync(batch, cancellationToken);
             var insert = batch.Where(x => !existing.Contains(BuildNetworkKey(x))).ToList();
-            summary.DuplicatesSkipped += batch.Count - insert.Count;
+            var updated = await BackfillRadioMetricsAsync(batch, existing, cancellationToken);
+            summary.DuplicatesSkipped += batch.Count - insert.Count - updated.MatchingRows;
 
-            if (insert.Count > 0)
+            if (insert.Count > 0 || updated.MatchingRows > 0)
             {
                 var previous = _db.ChangeTracker.AutoDetectChangesEnabled;
                 try
@@ -767,6 +778,8 @@ namespace SignalTracker.Services.ZipImport
                     await _db.tbl_network_log.AddRangeAsync(insert, cancellationToken);
                     await _db.SaveChangesAsync(cancellationToken);
                     summary.NetworkLogInserted += insert.Count;
+                    summary.NetworkLogBlerUpdated += updated.Bler;
+                    summary.NetworkLogUlRetxUpdated += updated.Retransmission;
                     _db.ChangeTracker.Clear();
                 }
                 finally
@@ -775,6 +788,40 @@ namespace SignalTracker.Services.ZipImport
                 }
             }
             batch.Clear();
+        }
+
+        private async Task<(int MatchingRows, int Bler, int Retransmission)> BackfillRadioMetricsAsync(List<tbl_network_log> batch, HashSet<string> existing, CancellationToken token)
+        {
+            var readings = batch.Where(row => existing.Contains(BuildNetworkKey(row)))
+                .Select(row => (Row: row, Value: NetworkLogOfflineRadioMetrics.ReadStoredMetrics(row.extra_json)))
+                .Where(sample => sample.Value.HasValues)
+                .ToDictionary(sample => BuildNetworkKey(sample.Row), sample => sample.Value);
+            if (readings.Count == 0) return default;
+
+            var sessionId = batch[0].session_id;
+            var min = batch.Min(row => row.timestamp);
+            var max = batch.Max(row => row.timestamp);
+            var stored = await _db.tbl_network_log
+                .Where(row => row.session_id == sessionId && row.timestamp >= min && row.timestamp <= max)
+                .ToListAsync(token);
+            var updatedKeys = new HashSet<string>(StringComparer.Ordinal);
+            var blerUpdated = 0;
+            var retxUpdated = 0;
+            foreach (var row in stored)
+            {
+                var key = BuildNetworkKey(row);
+                var added = NetworkLogOfflineRadioMetrics.AddMissing(row, readings.GetValueOrDefault(key));
+                if (added.HasValues)
+                {
+                    _db.Entry(row).Property(log => log.extra_json).IsModified = true;
+                    updatedKeys.Add(key);
+                    if (added.Bler.HasValue) blerUpdated++;
+                    if (added.Retransmission.HasValue) retxUpdated++;
+                }
+                else
+                    _db.Entry(row).State = EntityState.Detached;
+            }
+            return (updatedKeys.Count, blerUpdated, retxUpdated);
         }
 
         private async Task FlushNeighbourBatchAsync(List<tbl_network_log_neighbour> batch, ZipImportSummary summary, CancellationToken cancellationToken)

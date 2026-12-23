@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
 
@@ -65,6 +65,13 @@ namespace SignalTracker.Models
 
         // Baseline metrics
         [Column("baseline_avg_rsrp")]   public double? baseline_avg_rsrp { get; set; }
+        [Column("baseline_avg_pci")] public double? baseline_avg_pci { get; set; }
+        [Column("baseline_median_pci")] public double? baseline_median_pci { get; set; }
+        [Column("baseline_min_pci")] public double? baseline_min_pci { get; set; }
+        [Column("baseline_max_pci")] public double? baseline_max_pci { get; set; }
+        [Column("baseline_best_pci_avg")] public int? baseline_best_pci_avg { get; set; }
+        [Column("baseline_best_pci_min")] public int? baseline_best_pci_min { get; set; }
+        [Column("baseline_best_pci_max")] public int? baseline_best_pci_max { get; set; }
         [Column("baseline_avg_rsrq")]   public double? baseline_avg_rsrq { get; set; }
         [Column("baseline_avg_sinr")]   public double? baseline_avg_sinr { get; set; }
         [Column("baseline_median_rsrp")]public double? baseline_median_rsrp { get; set; }
@@ -85,6 +92,13 @@ namespace SignalTracker.Models
 
         // Optimized metrics
         [Column("optimized_avg_rsrp")]   public double? optimized_avg_rsrp { get; set; }
+        [Column("optimized_avg_pci")] public double? optimized_avg_pci { get; set; }
+        [Column("optimized_median_pci")] public double? optimized_median_pci { get; set; }
+        [Column("optimized_min_pci")] public double? optimized_min_pci { get; set; }
+        [Column("optimized_max_pci")] public double? optimized_max_pci { get; set; }
+        [Column("optimized_best_pci_avg")] public int? optimized_best_pci_avg { get; set; }
+        [Column("optimized_best_pci_min")] public int? optimized_best_pci_min { get; set; }
+        [Column("optimized_best_pci_max")] public int? optimized_best_pci_max { get; set; }
         [Column("optimized_avg_rsrq")]   public double? optimized_avg_rsrq { get; set; }
         [Column("optimized_avg_sinr")]   public double? optimized_avg_sinr { get; set; }
         [Column("optimized_median_rsrp")]public double? optimized_median_rsrp { get; set; }
@@ -105,6 +119,10 @@ namespace SignalTracker.Models
 
         // Difference metrics (optimized - baseline)
         [Column("diff_avg_rsrp")]   public double? diff_avg_rsrp { get; set; }
+        [Column("diff_avg_pci")] public double? diff_avg_pci { get; set; }
+        [Column("diff_median_pci")] public double? diff_median_pci { get; set; }
+        [Column("diff_min_pci")] public double? diff_min_pci { get; set; }
+        [Column("diff_max_pci")] public double? diff_max_pci { get; set; }
         [Column("diff_avg_rsrq")]   public double? diff_avg_rsrq { get; set; }
         [Column("diff_avg_sinr")]   public double? diff_avg_sinr { get; set; }
         [Column("diff_median_rsrp")]public double? diff_median_rsrp { get; set; }

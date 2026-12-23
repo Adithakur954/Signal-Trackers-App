@@ -3161,6 +3161,168 @@ public async Task<IActionResult> OutdoorCount(
             public string? operator_name { get; set; }
         }
 
+        [HttpGet("GetSessionVideoTesting")]
+        public async Task<IActionResult> GetSessionVideoTesting(
+            [FromQuery] string? sessionId = null,
+            [FromQuery] string[]? sessionIds = null,
+            [FromQuery] int? company_id = null)
+        {
+            var tokens = new[] { sessionId }.Concat(sessionIds ?? Array.Empty<string>())
+                .Where(value => !string.IsNullOrWhiteSpace(value))
+                .SelectMany(value => value!.Split(new[] { ',', ';', '|' },
+                    StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                .ToArray();
+            var requested = new List<int>(tokens.Length);
+            foreach (var token in tokens)
+            {
+                if (!int.TryParse(token, NumberStyles.Integer, CultureInfo.InvariantCulture, out var id) || id <= 0)
+                    return BadRequest(new { Status = 0, Message = "Session IDs must be positive integers." });
+                requested.Add(id);
+            }
+            var ids = requested.Distinct().ToArray();
+            if (ids.Length == 0)
+                return BadRequest(new { Status = 0, Message = "A valid sessionId or sessionIds is required." });
+
+            var singleResponse = (sessionIds == null || sessionIds.Length == 0) && tokens.Length == 1;
+
+            var targetCompanyId = GetTargetCompanyId(company_id);
+            var currentUserId = _userScope.GetCurrentUserId(User);
+            var useUserScope = UseCurrentUserScope(targetCompanyId, currentUserId);
+            if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
+                return Unauthorized(new { Status = 0, Message = "Unauthorized. Invalid Company." });
+
+            var ct = HttpContext.RequestAborted;
+            var conn = db.Database.GetDbConnection();
+            try
+            {
+                var results = await ReadSessionVideoTestingAsync(conn, ids,
+                    targetCompanyId, useUserScope ? currentUserId : null, ct);
+
+                // A global super admin may have copied session IDs from the other
+                // region. Respect explicit region requests and prefer the selected
+                // database whenever the same ID exists in both.
+                if (_userScope.IsSuperAdmin(User) && targetCompanyId == 0 &&
+                    results.Count < ids.Length && !HasExplicitVideoSessionRegion())
+                {
+                    var alternate = GetAlternateVideoSessionConnection(conn.ConnectionString);
+                    if (!string.IsNullOrWhiteSpace(alternate))
+                    {
+                        await using var alternateConnection = new MySqlConnection(alternate);
+                        var missingIds = ids.Where(id => !results.ContainsKey(id)).ToArray();
+                        var alternateResults = await ReadSessionVideoTestingAsync(alternateConnection,
+                            missingIds, 0, null, ct);
+                        foreach (var result in alternateResults)
+                            results.TryAdd(result.Key, result.Value);
+                    }
+                }
+
+                if (results.Count == 0)
+                    return NotFound(new { Status = 0, Message = "Session not found." });
+
+                if (singleResponse)
+                    return Ok(new { Status = 1, Data = results[ids[0]] });
+
+                return Ok(new
+                {
+                    Status = 1,
+                    Data = ids.Where(results.ContainsKey).Select(id => results[id]).ToArray(),
+                    unavailable_session_ids = ids.Where(id => !results.ContainsKey(id)).ToArray()
+                });
+            }
+            catch (MySqlException ex) when (ex.Number == 1054)
+            {
+                return StatusCode(503, new { Status = 0, Message = "Session video testing data is unavailable in this database." });
+            }
+        }
+
+        private bool HasExplicitVideoSessionRegion()
+        {
+            return new[] { "country_code", "countryCode", "region" }
+                .Any(name => !string.IsNullOrWhiteSpace(Request.Query[name].ToString()))
+                || !string.IsNullOrWhiteSpace(Request.Headers["x-country-code"].ToString());
+        }
+
+        private string? GetAlternateVideoSessionConnection(string source)
+        {
+            static string Identity(string value)
+            {
+                var settings = new MySqlConnectionStringBuilder(value);
+                return $"{settings.Server.ToUpperInvariant()}:{settings.Port}/{settings.Database}";
+            }
+
+            var configuration = HttpContext.RequestServices.GetRequiredService<IConfiguration>();
+            var primary = configuration.GetConnectionString("MySqlConnection");
+            var secondary = configuration.GetConnectionString("MySqlConnection2");
+            if (string.IsNullOrWhiteSpace(primary) || string.IsNullOrWhiteSpace(secondary))
+                return null;
+
+            var sourceIdentity = Identity(source);
+            var primaryIdentity = Identity(primary);
+            var secondaryIdentity = Identity(secondary);
+            if (primaryIdentity == secondaryIdentity)
+                return null;
+
+            var alternate = sourceIdentity == primaryIdentity ? secondary
+                : sourceIdentity == secondaryIdentity ? primary : null;
+            return MySqlConnectionStringHelper.EnsureZeroDateTimeHandling(alternate);
+        }
+
+        private static async Task<Dictionary<int, SessionVideoTestingResult>> ReadSessionVideoTestingAsync(
+            DbConnection conn, int[] ids, int companyId, int? userId, CancellationToken ct)
+        {
+            var shouldClose = conn.State != ConnectionState.Open;
+            try
+            {
+                if (shouldClose)
+                    await conn.OpenAsync(ct);
+
+                using var cmd = conn.CreateCommand();
+                var parameters = ids.Select((id, index) =>
+                {
+                    var name = $"@session{index}";
+                    cmd.Parameters.Add(new MySqlParameter(name, id));
+                    return name;
+                }).ToArray();
+                var scope = userId.HasValue ? "AND s.user_id = @userId"
+                    : companyId > 0 ? "AND u.company_id = @companyId" : "";
+                cmd.CommandText = $@"
+                    SELECT s.id, CASE WHEN JSON_VALID(s.extra_json)
+                                THEN JSON_EXTRACT(s.extra_json, '$.video_summary')
+                                ELSE NULL END
+                    FROM tbl_session s
+                    JOIN tbl_user u ON u.id = s.user_id
+                    WHERE s.id IN ({string.Join(", ", parameters)}) {scope}";
+                if (userId.HasValue)
+                    cmd.Parameters.Add(new MySqlParameter("@userId", userId.Value));
+                else if (companyId > 0)
+                    cmd.Parameters.Add(new MySqlParameter("@companyId", companyId));
+
+                using var reader = await cmd.ExecuteReaderAsync(ct);
+                var results = new Dictionary<int, SessionVideoTestingResult>();
+                while (await reader.ReadAsync(ct))
+                {
+                    var id = reader.GetInt32(0);
+                    JsonElement? summary = null;
+                    if (!reader.IsDBNull(1))
+                    {
+                        using var document = JsonDocument.Parse(reader.GetString(1));
+                        if (document.RootElement.ValueKind == JsonValueKind.Object)
+                            summary = document.RootElement.Clone();
+                    }
+                    results[id] = new SessionVideoTestingResult(id, summary.HasValue, summary);
+                }
+                return results;
+            }
+            finally
+            {
+                if (shouldClose && conn.State == ConnectionState.Open)
+                    await conn.CloseAsync();
+            }
+        }
+
+        private sealed record SessionVideoTestingResult(
+            int session_id, bool has_video_test, JsonElement? video_summary);
+
         [HttpGet("GetSessions")]
 public async Task<IActionResult> GetSessions(
     [FromQuery] int? company_id = null,
@@ -5624,7 +5786,7 @@ if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
                 : "ALL";
 
             var companyScope = await GetDashboardCompanyCacheScopeAsync(targetCompanyId, useUserScope ? currentUserId : 0);
-            string cacheKey = $"OpSamples:v4:{GetCacheCountryScope()}:{companyScope}:{opKey}:{netKey}:{fromKey}:{toKey}";
+            string cacheKey = $"OpSamples:v5:{GetCacheCountryScope()}:{companyScope}:{opKey}:{netKey}:{fromKey}:{toKey}";
 
             // =========================================================
             // 3. TRY REDIS
@@ -5705,7 +5867,7 @@ if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
                           OR UPPER(TRIM(n.network)) LIKE '%GSM%'
                           OR UPPER(TRIM(n.network)) LIKE '%GPRS%' THEN '2G'
                         ELSE TRIM(n.network)
-                    END AS network,
+                    END AS networkBucket,
                     COUNT(*) AS value,
                     ROUND(AVG(COALESCE(n.rsrp, 0)), 2) AS avg_rsrp,
                     ROUND(AVG(COALESCE(n.rsrq, 0)), 2) AS avg_rsrq,
@@ -5727,6 +5889,8 @@ if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
                   AND n.timestamp < @toExclusive
                   __SESSION_SCOPE_CLAUSE__
             ");
+
+                    sqlBuilder.AppendLine("GROUP BY operatorName, networkBucket");
 
                     if (opSet is { Count: > 0 })
                     {
@@ -5760,11 +5924,10 @@ if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
                         }
 
                         sqlBuilder.AppendLine(opSet is { Count: > 0 }
-                            ? $"   AND network IN ({string.Join(", ", netParams)})"
-                            : $"HAVING network IN ({string.Join(", ", netParams)})");
+                            ? $"   AND networkBucket IN ({string.Join(", ", netParams)})"
+                            : $"HAVING networkBucket IN ({string.Join(", ", netParams)})");
                     }
 
-                    sqlBuilder.AppendLine("GROUP BY operatorName, network");
                     sqlBuilder.AppendLine("ORDER BY value DESC;");
 
                     cmd.CommandText = sqlBuilder.ToString().Replace("__SESSION_SCOPE_CLAUSE__", sessionScopeClause);
@@ -6376,7 +6539,9 @@ if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
             [FromQuery] string? networkType,
             [FromQuery] DateTime? from,
             [FromQuery] DateTime? to,
-            [FromQuery] int? company_id = null) // <--- ADDED PARAMETER
+            [FromQuery] int? company_id = null,
+            [FromQuery] bool allTime = false,
+            [FromQuery] bool? bandsOnly = null)
         {
             // =========================================================
             // 1. SMART SECURITY: RESOLVE COMPANY ID
@@ -6389,9 +6554,11 @@ if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
                 return Unauthorized(new { Status = 0, Message = "Unauthorized. Invalid Company." });
             }
 
-            // Always bound this aggregation. Without explicit dates the previous
-            // SQL scanned all network-log history and regularly timed out.
-            var hasDateFilter = true;
+            // The overview requests historical bands; the chart defaults to 21 days.
+            var hasDateFilter = !allTime || from.HasValue || to.HasValue;
+            var distinctBands = bandsOnly ?? (!hasDateFilter
+                && string.IsNullOrWhiteSpace(operatorName)
+                && string.IsNullOrWhiteSpace(networkType));
             var effectiveTo = to ?? DateTime.UtcNow;
             var effectiveFrom = from ?? effectiveTo.AddDays(-21);
             if (effectiveFrom > effectiveTo)
@@ -6406,11 +6573,13 @@ if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
             // =========================================================
             string opKey = operatorName ?? "ALL";
             string netKey = networkType ?? "ALL";
-            string fromKey = effectiveFrom.ToString("yyyyMMdd");
-            string toKey = effectiveTo.ToString("yyyyMMdd");
+            string fromKey = hasDateFilter ? effectiveFrom.ToString("yyyyMMdd") : "all";
+            string toKey = hasDateFilter ? effectiveTo.ToString("yyyyMMdd") : "all";
 
             var companyScope = await GetDashboardCompanyCacheScopeAsync(targetCompanyId, useUserScope ? currentUserId : 0);
             string cacheKey = $"BandDist:{GetCacheCountryScope()}:{companyScope}:{opKey}:{netKey}:{fromKey}:{toKey}";
+            if (distinctBands)
+                cacheKey += ":bandsOnly";
 
             // =========================================================
             // 4. TRY REDIS
@@ -6443,20 +6612,13 @@ if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
                 {
                     cmd.CommandTimeout = HeavyQueryTimeoutSeconds;
 
-                    string sqlCore = @"
-            SELECT
-                t.operatorName,
-                t.network,
-                t.band,
-                COUNT(*) AS count
-            FROM
-            (
-                SELECT
-                    n.m_alpha_long AS operatorName,
-                    n.network,
-                    COALESCE(
-                        NULLIF(n.band, '-1'),
-                        CASE
+                    var selectColumns = distinctBands
+                        ? "DISTINCT t.band"
+                        : "t.operatorName, t.network, t.band, COUNT(*) AS count";
+                    var grouping = distinctBands
+                        ? ""
+                        : "GROUP BY t.operatorName, t.network, t.band ORDER BY count DESC";
+                    const string inferredBand = @"CASE
                             WHEN n.earfcn BETWEEN 0 AND 599 THEN '1'
                             WHEN n.earfcn BETWEEN 1200 AND 1949 THEN '3'
                             WHEN n.earfcn BETWEEN 2400 AND 2649 THEN '5'
@@ -6469,19 +6631,49 @@ if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
                             WHEN n.earfcn BETWEEN 151600 AND 160600 THEN 'n28'
                             WHEN n.earfcn BETWEEN 422000 AND 434000 THEN 'n40'
                             ELSE NULL
-                        END
+                        END";
+                    string sqlCore = $@"
+            SELECT {selectColumns}
+            FROM
+            (
+                SELECT
+                    n.m_alpha_long AS operatorName,
+                    n.network,
+                    COALESCE(
+                        NULLIF(n.band, '-1'),
+                        {inferredBand}
                     ) AS band
                 FROM tbl_network_log n
-                {0}
-                WHERE {1}
+                {{0}}
+                WHERE {{1}}
                   AND (@applyDate = 0 OR (n.timestamp BETWEEN @from AND @to))
                   AND (@operatorName IS NULL OR n.m_alpha_long = @operatorName)
                   AND (@networkType IS NULL OR n.network = @networkType)
             ) t
             WHERE t.band IS NOT NULL
-            GROUP BY t.operatorName, t.network, t.band
-            ORDER BY count DESC;
+            {grouping};
             ";
+
+                    if (distinctBands && !hasDateFilter && targetCompanyId == 0 && !useUserScope &&
+                        string.IsNullOrWhiteSpace(operatorName) && string.IsNullOrWhiteSpace(networkType))
+                    {
+                        // The covering band/EARFCN/session index supports a distinct
+                        // lookup plus a range scan for only the missing stored bands.
+                        sqlCore = $@"
+            SELECT t.band
+            FROM (
+                SELECT DISTINCT n.band
+                FROM tbl_network_log n
+                {{0}}
+                WHERE {{1}} AND n.band IS NOT NULL AND n.band <> '-1'
+                UNION
+                SELECT DISTINCT {inferredBand} AS band
+                FROM tbl_network_log n
+                {{0}}
+                WHERE {{1}} AND (n.band IS NULL OR n.band = '-1')
+            ) t
+            WHERE t.band IS NOT NULL;";
+                    }
 
                     if (targetCompanyId == 0 && !useUserScope)
                     {
@@ -6517,6 +6709,12 @@ if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
                     {
                         while (await reader.ReadAsync())
                         {
+                            if (distinctBands)
+                            {
+                                result.Add(new { band = reader.GetString(0) });
+                                continue;
+                            }
+
                             result.Add(new
                             {
                                 operatorName = reader.IsDBNull(0) ? null : reader.GetString(0),
@@ -6635,15 +6833,28 @@ if (targetCompanyId == 0 && !_userScope.IsSuperAdmin(User) && !useUserScope)
                 NULLIF(TRIM(u.make), ''),
                 'Unknown'
             ) AS name,
-            COUNT(*) AS value,
-            AVG(n.rsrp) AS avg_rsrp,
-            AVG(n.rsrq) AS avg_rsrq,
-            AVG(n.sinr) AS avg_sinr
-        FROM tbl_network_log n
+            CAST(SUM(n.sample_count) AS SIGNED) AS value,
+            SUM(n.rsrp_sum) / NULLIF(SUM(n.rsrp_count), 0) AS avg_rsrp,
+            SUM(n.rsrq_sum) / NULLIF(SUM(n.rsrq_count), 0) AS avg_rsrq,
+            SUM(n.sinr_sum) / NULLIF(SUM(n.sinr_count), 0) AS avg_sinr
+        FROM (
+            SELECT
+                n.session_id,
+                COUNT(*) AS sample_count,
+                SUM(n.rsrp) AS rsrp_sum,
+                COUNT(n.rsrp) AS rsrp_count,
+                SUM(n.rsrq) AS rsrq_sum,
+                COUNT(n.rsrq) AS rsrq_count,
+                SUM(n.sinr) AS sinr_sum,
+                COUNT(n.sinr) AS sinr_count
+            FROM tbl_network_log n
+            WHERE 1=1
+              {1}
+            GROUP BY n.session_id
+        ) n
         JOIN tbl_session s ON n.session_id = s.id
         JOIN tbl_user u ON u.id = s.user_id
         WHERE {0}
-          {1}
         GROUP BY COALESCE(
             NULLIF(TRIM(u.make), ''),
             'Unknown'

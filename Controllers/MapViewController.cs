@@ -13984,6 +13984,33 @@ public async Task<IActionResult> UploadSitePredictionCsv([FromForm] UploadSitePr
             throw new InvalidOperationException("No available scenario slot. Please delete an old scenario or send scenario/scenario_id between 1 and 6.");
         }
 
+        // Lowest site scenario slot (1..6) the project does not use yet; null when all are used.
+        private static async Task<int?> FindFreeSitePredictionScenarioAsync(DbConnection conn, long projectId)
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
+                SELECT DISTINCT scenario
+                FROM site_prediction_optimized
+                WHERE tbl_project_id = @pid
+                  AND scenario BETWEEN 1 AND 6;";
+            Add(cmd, "@pid", projectId);
+            var used = new HashSet<int>();
+            await using (var reader = await cmd.ExecuteReaderAsync())
+            {
+                while (await reader.ReadAsync())
+                {
+                    if (!reader.IsDBNull(0))
+                        used.Add(Convert.ToInt32(reader.GetValue(0)));
+                }
+            }
+            for (var scenario = 1; scenario <= 6; scenario++)
+            {
+                if (!used.Contains(scenario))
+                    return scenario;
+            }
+            return null;
+        }
+
         private static bool TryGetLongToken(Newtonsoft.Json.Linq.JObject item, string key, out long value)
         {
             value = 0;
@@ -15741,6 +15768,13 @@ public class DeleteLtePredictionOptimisedScenarioRequest
     public long ScenarioId { get; set; }
 }
 
+public class RenameLtePredictionOptimisedScenarioRequest
+{
+    public long ProjectId { get; set; }
+    public long ScenarioId { get; set; }
+    public string? ScenarioName { get; set; }
+}
+
 [HttpGet, Route("GetSitePredictionScenarios")]
 public async Task<IActionResult> GetSitePredictionScenarios([FromQuery] long projectId)
 {
@@ -15866,6 +15900,66 @@ public async Task<IActionResult> GetSitePredictionScenarios([FromQuery] long pro
                 {
                     Status = 0,
                     Message = "Error deleting site prediction scenario.",
+                    Details = SafeException.Get(ex)
+                });
+            }
+        }
+
+        // Renames an optimized scenario (the name shown in the map's scenario list).
+        // The public number stays: it is what results and grids are keyed on.
+        [HttpPost, Route("RenameLtePredictionOptimisedScenario")]
+        public async Task<IActionResult> RenameLtePredictionOptimisedScenario([FromBody] RenameLtePredictionOptimisedScenarioRequest? model)
+        {
+            if (model == null)
+                return BadRequest(new { Status = 0, Message = "Invalid payload." });
+            if (model.ProjectId <= 0)
+                return BadRequest(new { Status = 0, Message = "ProjectId is required." });
+            if (model.ScenarioId <= 0)
+                return BadRequest(new { Status = 0, Message = "scenario_id must be greater than 0" });
+
+            var name = (model.ScenarioName ?? string.Empty).Trim();
+            if (name.Length == 0)
+                return BadRequest(new { Status = 0, Message = "Scenario name is required." });
+            if (name.Length > 200)
+                return BadRequest(new { Status = 0, Message = "Scenario name must be 200 characters or fewer." });
+
+            try
+            {
+                var conn = db.Database.GetDbConnection();
+                if (conn.State != ConnectionState.Open)
+                    await conn.OpenAsync();
+
+                await using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"
+                    UPDATE lte_optimization_scenarios
+                    SET scenario_name = @name,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE project_id = @pid
+                      AND scenario_id = @scenarioId;";
+                Add(cmd, "@name", name);
+                Add(cmd, "@pid", model.ProjectId);
+                Add(cmd, "@scenarioId", model.ScenarioId);
+                var updated = await cmd.ExecuteNonQueryAsync();
+                await InvalidateMapViewCachesAsync();
+
+                if (updated == 0)
+                    return NotFound(new { Status = 0, Message = $"Scenario {model.ScenarioId} not found." });
+
+                return Ok(new
+                {
+                    Status = 1,
+                    Message = $"Scenario {model.ScenarioId} renamed.",
+                    ProjectId = model.ProjectId,
+                    ScenarioId = model.ScenarioId,
+                    ScenarioName = name
+                });
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new
+                {
+                    Status = 0,
+                    Message = "Error renaming LTE optimized scenario.",
                     Details = SafeException.Get(ex)
                 });
             }
@@ -16492,6 +16586,33 @@ public async Task<IActionResult> AddSitePrediction([FromBody] AddSitePredictionM
 
         await EnsureSitePredictionBandColumnsAsync(conn);
 
+        // Save target: baseline (default) or a site scenario.
+        var saveTarget = (model.SaveTarget ?? "baseline").Trim().ToLowerInvariant();
+        var saveToNewScenario = saveTarget is "new_scenario" or "new-scenario" or "newscenario" or "new";
+        var saveToScenario = saveToNewScenario || saveTarget == "scenario";
+        int? targetScenario = null;
+        HashSet<string>? optimizedColumnSet = null;
+        if (saveToScenario)
+        {
+            await EnsureSitePredictionOptimizedTableAsync(conn);
+            optimizedColumnSet = new HashSet<string>(
+                await GetTableColumnSetAsync(conn, "site_prediction_optimized"),
+                StringComparer.OrdinalIgnoreCase);
+            if (saveToNewScenario)
+            {
+                targetScenario = await FindFreeSitePredictionScenarioAsync(conn, model.ProjectId);
+                if (!targetScenario.HasValue)
+                    return BadRequest("All 6 scenarios are in use. Delete a scenario first, or save to an existing one.");
+            }
+            else
+            {
+                if (!model.Scenario.HasValue || model.Scenario.Value < 1 || model.Scenario.Value > 6)
+                    return BadRequest("Scenario must be between 1 and 6.");
+                targetScenario = model.Scenario.Value;
+            }
+        }
+        var targetTable = saveToScenario ? "site_prediction_optimized" : "site_prediction";
+
         var nodeId = string.IsNullOrWhiteSpace(model.NodeId)
             ? string.IsNullOrWhiteSpace(model.NodeIdSnake)
                 ? model.NodeBId
@@ -16510,7 +16631,7 @@ public async Task<IActionResult> AddSitePrediction([FromBody] AddSitePredictionM
             model.Cluster);
         var nodeColumnInfo = nodeId == null
             ? null
-            : await GetFirstExistingColumnInfoAsync(conn, "site_prediction", "node_id", "nodeb_id", "node_b_id");
+            : await GetFirstExistingColumnInfoAsync(conn, targetTable, "node_id", "nodeb_id", "node_b_id");
 
         object? nodeInsertParamValue = null;
         string? nodeColumn = null;
@@ -16526,7 +16647,7 @@ public async Task<IActionResult> AddSitePrediction([FromBody] AddSitePredictionM
                 if (!TryParseNodeIdForNumericColumn(nodeId, out var parsedNodeId))
                 {
                     return BadRequest(
-                        $"Node B ID '{nodeId}' must be numeric because site_prediction.{nodeColumnInfo.Name} is stored as {nodeColumnInfo.ColumnType}.");
+                        $"Node B ID '{nodeId}' must be numeric because {targetTable}.{nodeColumnInfo.Name} is stored as {nodeColumnInfo.ColumnType}.");
                 }
 
                 nodeColumn = nodeColumnInfo.Name;
@@ -16534,18 +16655,36 @@ public async Task<IActionResult> AddSitePrediction([FromBody] AddSitePredictionM
             }
         }
 
-        var nodeInsertColumn = string.IsNullOrWhiteSpace(nodeColumn) ? string.Empty : $", `{nodeColumn}`";
-        var nodeInsertValue = string.IsNullOrWhiteSpace(nodeColumn) ? string.Empty : ", @nodeId";
+        var insertPairs = new List<(string Column, string Value)>
+        {
+            ("tbl_project_id", "@pid"), ("site", "@site"), ("site_name", "@siteName"),
+            ("cluster", "@cluster"), ("sector", "@sec"), ("cell_id", "@cid"),
+            ("latitude", "@lat"), ("longitude", "@lon"), ("pci", "@pci"),
+            ("azimuth", "@azi"), ("band", "@band"), ("earfcn", "@earfcn"),
+            ("Technology", "@tech"), ("height", "@h"), ("m_tilt", "@mt"), ("e_tilt", "@et"),
+        };
+        if (!string.IsNullOrWhiteSpace(nodeColumn))
+            insertPairs.Add((nodeColumn, "@nodeId"));
+        if (saveToScenario)
+        {
+            // Scenario-only site: no baseline row behind it (site_prediction_id NULL).
+            insertPairs = insertPairs.Where(p => optimizedColumnSet!.Contains(p.Column)).ToList();
+            insertPairs.Add(("site_prediction_id", "NULL"));
+            insertPairs.Add(("scenario", "@scenario"));
+            insertPairs.Add(("is_updated", "1"));
+            insertPairs.Add(("version", "0"));
+            insertPairs.Add(("status", "'added'"));
+            insertPairs.Add(("created_at", "UTC_TIMESTAMP()"));
+            insertPairs.Add(("updated_at", "UTC_TIMESTAMP()"));
+            insertPairs.Add(("updated_by", "@updatedBy"));
+        }
+        var updatedBy = saveToScenario ? ResolveSitePredictionUpdatedBy() : null;
 
-        // 1. ADDED missing columns: cluster, earfcn
         string sql = $@"
-        INSERT INTO site_prediction (
-            tbl_project_id, site, site_name, cluster, sector, cell_id,
-            latitude, longitude, pci, azimuth, band, earfcn,
-            Technology, height, m_tilt, e_tilt{nodeInsertColumn}
+        INSERT INTO `{targetTable}` (
+            {string.Join(", ", insertPairs.Select(p => $"`{p.Column}`"))}
         ) VALUES (
-            @pid, @site, @siteName, @cluster, @sec, @cid, @lat, @lon,
-            @pci, @azi, @band, @earfcn, @tech, @h, @mt, @et{nodeInsertValue}
+            {string.Join(", ", insertPairs.Select(p => p.Value))}
         );";
 
         foreach (var tech in model.Technologies)
@@ -16596,6 +16735,11 @@ public async Task<IActionResult> AddSitePrediction([FromBody] AddSitePredictionM
                     {
                         AddParam(cmd, "@nodeId", nodeInsertParamValue);
                     }
+                    if (saveToScenario)
+                    {
+                        AddParam(cmd, "@scenario", targetScenario!.Value);
+                        AddParam(cmd, "@updatedBy", (object?)updatedBy ?? DBNull.Value);
+                    }
 
                     await cmd.ExecuteNonQueryAsync();
                 }
@@ -16603,7 +16747,13 @@ public async Task<IActionResult> AddSitePrediction([FromBody] AddSitePredictionM
         }
 
         await InvalidateMapViewCachesAsync();
-        return Ok(new { Status = 1, Message = "Inserted successfully." });
+        return Ok(new
+        {
+            Status = 1,
+            Message = saveToScenario ? $"Inserted into scenario {targetScenario}." : "Inserted successfully.",
+            SaveTarget = saveToScenario ? "scenario" : "baseline",
+            Scenario = targetScenario,
+        });
     }
     catch (Exception ex)
     {
@@ -16675,6 +16825,184 @@ public async Task<IActionResult> AddSitePrediction([FromBody] AddSitePredictionM
             };
             await SetMapViewCacheAsync(cacheKey, rows);
             return Json(response);
+        }
+
+        public class CopySitePredictionFromProjectRequest
+        {
+            public long SourceProjectId { get; set; }
+            public long TargetProjectId { get; set; }
+            // false: add the source sites, skipping cells the target already has.
+            // true: delete the target's sites first, then copy.
+            public bool ReplaceExisting { get; set; }
+            public int? CompanyId { get; set; }
+        }
+
+        // Projects (in the caller's company) that have sites, for the
+        // "Import sites from another project" picker. The target is excluded.
+        [HttpGet, Route("GetSitePredictionSourceProjects")]
+        public async Task<IActionResult> GetSitePredictionSourceProjects(
+            [FromQuery] long targetProjectId,
+            [FromQuery] int? company_id = null)
+        {
+            bool isSuperAdmin = _userScope.IsSuperAdmin(User);
+            int companyId = GetTargetCompanyId(company_id);
+            if (!isSuperAdmin && companyId == 0)
+                return StatusCode(StatusCodes.Status403Forbidden, new { Status = 0, Message = "Unable to resolve company context." });
+
+            try
+            {
+                var conn = db.Database.GetDbConnection();
+                if (conn.State != System.Data.ConnectionState.Open)
+                    await conn.OpenAsync();
+
+                await using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"
+                    SELECT p.id, p.project_name, COUNT(s.id) AS site_rows,
+                           COUNT(DISTINCT s.site) AS sites, p.created_on
+                    FROM tbl_project p
+                    JOIN site_prediction s ON s.tbl_project_id = p.id
+                    WHERE p.id <> @target
+                      AND (@cid = 0 OR p.company_id = @cid)
+                    GROUP BY p.id, p.project_name, p.created_on
+                    ORDER BY p.id DESC;";
+                Add(cmd, "@target", targetProjectId);
+                Add(cmd, "@cid", companyId);
+
+                var rows = new List<object>();
+                await using var reader = await cmd.ExecuteReaderAsync();
+                while (await reader.ReadAsync())
+                {
+                    rows.Add(new
+                    {
+                        project_id = Convert.ToInt64(reader.GetValue(0)),
+                        project_name = reader.IsDBNull(1) ? null : reader.GetValue(1)?.ToString(),
+                        site_rows = Convert.ToInt32(reader.GetValue(2)),
+                        sites = Convert.ToInt32(reader.GetValue(3)),
+                        created_on = reader.IsDBNull(4) ? null : reader.GetValue(4)?.ToString(),
+                    });
+                }
+                return Ok(new { Status = 1, Data = rows });
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { Status = 0, Message = "Error loading projects with sites.", Details = SafeException.Get(ex) });
+            }
+        }
+
+        // Copies site rows from one project to another (the source keeps its sites,
+        // unlike AssignExistingSitePredictionToProject, which moves them).
+        [HttpPost, Route("CopySitePredictionFromProject")]
+        public async Task<IActionResult> CopySitePredictionFromProject([FromBody] CopySitePredictionFromProjectRequest? model)
+        {
+            if (model == null || model.SourceProjectId <= 0 || model.TargetProjectId <= 0)
+                return BadRequest(new { Status = 0, Message = "SourceProjectId and TargetProjectId are required." });
+            if (model.SourceProjectId == model.TargetProjectId)
+                return BadRequest(new { Status = 0, Message = "Source and target project must be different." });
+
+            bool isSuperAdmin = _userScope.IsSuperAdmin(User);
+            int companyId = GetTargetCompanyId(model.CompanyId);
+            if (!isSuperAdmin && companyId == 0)
+                return StatusCode(StatusCodes.Status403Forbidden, new { Status = 0, Message = "Unable to resolve company context." });
+            if (companyId > 0)
+            {
+                if (!await CheckProjectAccessAsync((int)model.SourceProjectId, companyId) ||
+                    !await CheckProjectAccessAsync((int)model.TargetProjectId, companyId))
+                    return StatusCode(StatusCodes.Status403Forbidden, new { Status = 0, Message = "Project does not belong to your company." });
+            }
+
+            try
+            {
+                var conn = db.Database.GetDbConnection();
+                if (conn.State != System.Data.ConnectionState.Open)
+                    await conn.OpenAsync();
+
+                // Copy every column except the key, so columns added later are copied too.
+                var columns = new List<string>();
+                await using (var colCmd = conn.CreateCommand())
+                {
+                    colCmd.CommandText = @"
+                        SELECT column_name FROM information_schema.columns
+                        WHERE table_schema = DATABASE() AND table_name = 'site_prediction'
+                          AND column_name <> 'id'
+                          AND extra NOT LIKE '%GENERATED%'
+                        ORDER BY ordinal_position;";
+                    await using var colReader = await colCmd.ExecuteReaderAsync();
+                    while (await colReader.ReadAsync())
+                        columns.Add(colReader.GetString(0));
+                }
+                if (!columns.Contains("tbl_project_id"))
+                    return StatusCode(500, new { Status = 0, Message = "site_prediction has no tbl_project_id column." });
+
+                string Q(string c) => "`" + c.Replace("`", "``") + "`";
+                var insertList = string.Join(", ", columns.Select(Q));
+                var selectList = string.Join(", ", columns.Select(c =>
+                    c == "tbl_project_id" ? "@target" : "src." + Q(c)));
+
+                // A cell is the same when site, cell, sector and band match (null-safe).
+                var keyColumns = new[] { "site", "cell_id", "sector", "band" }.Where(columns.Contains).ToList();
+                var duplicateFilter = keyColumns.Count == 0
+                    ? ""
+                    : $@"
+                      AND NOT EXISTS (
+                          SELECT 1 FROM site_prediction dst
+                          WHERE dst.tbl_project_id = @target
+                            AND {string.Join(" AND ", keyColumns.Select(c => $"dst.{Q(c)} <=> src.{Q(c)}"))}
+                      )";
+
+                await using var tx = await conn.BeginTransactionAsync();
+                int deleted = 0;
+                if (model.ReplaceExisting)
+                {
+                    await using var del = conn.CreateCommand();
+                    del.Transaction = tx;
+                    del.CommandText = "DELETE FROM site_prediction WHERE tbl_project_id = @target;";
+                    Add(del, "@target", model.TargetProjectId);
+                    deleted = await del.ExecuteNonQueryAsync();
+                }
+
+                int sourceRows;
+                await using (var count = conn.CreateCommand())
+                {
+                    count.Transaction = tx;
+                    count.CommandText = "SELECT COUNT(*) FROM site_prediction WHERE tbl_project_id = @source;";
+                    Add(count, "@source", model.SourceProjectId);
+                    sourceRows = Convert.ToInt32(await count.ExecuteScalarAsync());
+                }
+
+                int inserted;
+                await using (var ins = conn.CreateCommand())
+                {
+                    ins.Transaction = tx;
+                    ins.CommandText = $@"
+                        INSERT INTO site_prediction ({insertList})
+                        SELECT {selectList}
+                        FROM site_prediction src
+                        WHERE src.tbl_project_id = @source{duplicateFilter}
+                        ORDER BY src.id;";
+                    Add(ins, "@source", model.SourceProjectId);
+                    Add(ins, "@target", model.TargetProjectId);
+                    inserted = await ins.ExecuteNonQueryAsync();
+                }
+
+                await tx.CommitAsync();
+                await InvalidateMapViewCachesAsync();
+
+                return Ok(new
+                {
+                    Status = 1,
+                    Message = $"{inserted} site rows copied from project {model.SourceProjectId}.",
+                    SourceProjectId = model.SourceProjectId,
+                    TargetProjectId = model.TargetProjectId,
+                    SourceRows = sourceRows,
+                    Inserted = inserted,
+                    SkippedExisting = sourceRows - inserted,
+                    DeletedExisting = deleted
+                });
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { Status = 0, Message = "Error copying sites.", Details = SafeException.Get(ex) });
+            }
         }
 
         [HttpPost, Route("AssignExistingSitePredictionToProject")]
@@ -18877,6 +19205,9 @@ public async Task<IActionResult> GetSitePredictionOptimised(
 
         var optimizedColumns = await GetTableColumnSetAsync(conn, "lte_prediction_optimised_results");
         var baselineColumns = await GetTableColumnSetAsync(conn, "lte_prediction_baseline_results");
+        var optimizedSiteColumns = selectedScenario.HasValue
+            ? await GetTableColumnSetAsync(conn, "site_prediction_optimized")
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string? optimizedCombinedColumn = null;
         foreach (var candidate in new[] { "node_b_cell_id", "nodeb_id_cell_id" })
         {
@@ -19036,7 +19367,10 @@ public async Task<IActionResult> GetSitePredictionOptimised(
             string? scenarioClause = null;
             if (optimizedColumns.Contains("public_scenario_id") && optimizedColumns.Contains("scenario_id"))
             {
-                scenarioClause = "(o.`public_scenario_id` = @scenario_id OR (o.`public_scenario_id` IS NULL AND o.`scenario_id` = @scenario_id))";
+                // The UI uses the public scenario number, while older callers and
+                // job-status responses can send lte_optimization_scenarios.id.
+                // Both columns identify the same optimized result set.
+                scenarioClause = "(o.`public_scenario_id` = @scenario_id OR o.`scenario_id` = @scenario_id)";
             }
             else if (optimizedColumns.Contains("public_scenario_id"))
             {
@@ -19053,6 +19387,61 @@ public async Task<IActionResult> GetSitePredictionOptimised(
             }
         }
         var baselineWhere = BuildWhereClause("b", baselineColumns, baselineSectorColumn, baselineBandColumn);
+
+        // A scenario can contain a newly added site which has no baseline rows.
+        // The old whole-request fallback below would return unrelated baseline
+        // rows whenever the optimized lookup missed that site's identity. Track
+        // scenario membership separately so a new-site request cannot silently
+        // display baseline data as if it were optimized data.
+        var scenarioSiteWhere = "1=0";
+        var scenarioSiteLookupValues = new List<string>();
+        if (selectedScenario.HasValue && optimizedSiteColumns.Count > 0)
+        {
+            var scenarioSiteAnd = new List<string>();
+            if (projectId.HasValue && optimizedSiteColumns.Contains("tbl_project_id"))
+                scenarioSiteAnd.Add("s.`tbl_project_id` = @project_id");
+            if (optimizedSiteColumns.Contains("scenario"))
+                scenarioSiteAnd.Add("s.`scenario` = @scenario_id");
+
+            var scenarioSiteLookups = new List<string>();
+            scenarioSiteLookupValues = lookupSiteIds
+                .Concat(lookupNodeBIds)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            var hasScenarioSiteLookup = scenarioSiteLookupValues.Count > 0 && optimizedSiteColumns.Contains("site");
+            var hasScenarioCellLookup = lookupCellIds.Count > 0 && optimizedSiteColumns.Contains("cell_id");
+
+            if (hasScenarioSiteLookup && hasScenarioCellLookup)
+            {
+                scenarioSiteLookups.Add($"({InLookup("s", "site", "scenario_site_id", scenarioSiteLookupValues)} AND {InLookup("s", "cell_id", "cell_id", lookupCellIds)})");
+            }
+            else
+            {
+                if (hasScenarioSiteLookup)
+                    scenarioSiteLookups.Add(InLookup("s", "site", "scenario_site_id", scenarioSiteLookupValues));
+                if (hasScenarioCellLookup)
+                    scenarioSiteLookups.Add(InLookup("s", "cell_id", "cell_id", lookupCellIds));
+            }
+
+            // Site+cell is the stable membership key for a newly added site.
+            // Do not add sector/band as extra AND conditions here: their display
+            // aliases can differ from the scenario table even when the site is
+            // valid, which would re-enable the incorrect baseline fallback.
+            if (scenarioSiteLookups.Count == 0 &&
+                !string.IsNullOrWhiteSpace(lookupSector) &&
+                optimizedSiteColumns.Contains("sector"))
+                scenarioSiteLookups.Add(Eq("s", "sector", "sector_lookup"));
+            if (scenarioSiteLookups.Count == 0 &&
+                !string.IsNullOrWhiteSpace(trimmedBand) &&
+                optimizedSiteColumns.Contains("band"))
+                scenarioSiteLookups.Add(Eq("s", "band", "band_lookup"));
+
+            if (scenarioSiteLookups.Count > 0 && scenarioSiteAnd.Count > 0)
+            {
+                scenarioSiteAnd.Add($"({string.Join(" OR ", scenarioSiteLookups)})");
+                scenarioSiteWhere = string.Join(" AND ", scenarioSiteAnd);
+            }
+        }
 
         var optimizedSectorSelect = !string.IsNullOrWhiteSpace(optimizedSectorColumn)
             ? $"o.`{optimizedSectorColumn}` AS sector_lookup"
@@ -19080,6 +19469,12 @@ WITH optimized_source AS (
     FROM lte_prediction_optimised_results o
     WHERE {optimizedWhere}
     {optimizedPolygonFilter}
+),
+scenario_site_rows AS (
+    SELECT 1 AS present
+    FROM site_prediction_optimized s
+    WHERE {scenarioSiteWhere}
+    LIMIT 1
 ),
 optimized_rows AS (
     SELECT *
@@ -19130,7 +19525,8 @@ SELECT
     b.site_id, b.node_b_cell_id, b.sector_lookup, b.band,
     'lte_prediction_baseline_results' AS source_table
 FROM baseline_rows b
-WHERE NOT EXISTS (SELECT 1 FROM optimized_rows);";
+WHERE NOT EXISTS (SELECT 1 FROM optimized_rows)
+  AND NOT EXISTS (SELECT 1 FROM scenario_site_rows);";
 
         if (projectId.HasValue) Add(cmd, "@project_id", projectId.Value);
         if (polygonIds.Count > 0) Add(cmd, "@pid", projectId!.Value);
@@ -19140,8 +19536,13 @@ WHERE NOT EXISTS (SELECT 1 FROM optimized_rows);";
         for (var i = 0; i < lookupCellIds.Count; i++) Add(cmd, $"@cell_id_{i}", lookupCellIds[i]);
         for (var i = 0; i < lookupNodeBCellIds.Count; i++) Add(cmd, $"@node_b_cell_id_{i}", lookupNodeBCellIds[i]);
         if (!string.IsNullOrWhiteSpace(lookupSector)) Add(cmd, "@sector_lookup", lookupSector);
-        if (!string.IsNullOrWhiteSpace(trimmedBand) && (!string.IsNullOrWhiteSpace(optimizedBandColumn) || !string.IsNullOrWhiteSpace(baselineBandColumn)))
+        if (!string.IsNullOrWhiteSpace(trimmedBand) &&
+            (!string.IsNullOrWhiteSpace(optimizedBandColumn) ||
+             !string.IsNullOrWhiteSpace(baselineBandColumn) ||
+             optimizedSiteColumns.Contains("band")))
             Add(cmd, "@band_lookup", trimmedBand);
+        for (var i = 0; i < scenarioSiteLookupValues.Count; i++)
+            Add(cmd, $"@scenario_site_id_{i}", scenarioSiteLookupValues[i]);
         if (selectedScenario.HasValue) Add(cmd, "@scenario_id", selectedScenario.Value);
 
         var rows = new List<Dictionary<string, object?>>();

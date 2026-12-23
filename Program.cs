@@ -288,6 +288,8 @@ internal class Program
         builder.Services.AddScoped<LicenseFeatureService>();
         builder.Services.AddScoped<LoginLockFallbackService>();
         builder.Services.AddScoped<PythonBridgeService>();
+        builder.Services.AddSingleton<RfPlanningStorage>();
+        builder.Services.AddHostedService<RfPlanningImportWorker>();
         builder.Services.AddScoped<SitePredictionService>();
         builder.Services.AddScoped<NetworkLogDataService>();
         builder.Services.AddScoped<ZipImportService>();
@@ -613,6 +615,12 @@ internal class Program
         // ----------------------------------------------------
         // ROUTES
         // ----------------------------------------------------
+        app.MapGet("/ping", (HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return Results.Ok(new { status = "ok" });
+        }).AllowAnonymous();
+
         app.MapControllers();
 
         Console.WriteLine("Application started successfully");

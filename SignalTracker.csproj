@@ -45,6 +45,7 @@
     <EmbeddedResource Include="Database\Migrations\005_rf_log_company_email.sql" LogicalName="SignalTracker.RfLogCompanyEmailSchema.sql" />
     <EmbeddedResource Include="Database\Migrations\006_rf_mobile_upload_credentials.sql" LogicalName="SignalTracker.RfMobileCredentialSchema.sql" />
     <EmbeddedResource Include="Database\Migrations\007_rf_mobile_enrollments.sql" LogicalName="SignalTracker.RfMobileEnrollmentSchema.sql" />
+    <EmbeddedResource Include="Database\Migrations\009_rf_planning_library.sql" LogicalName="SignalTracker.RfPlanningLibrary.sql" />
   </ItemGroup>
   <!-- Packages (single group) -->
   <ItemGroup>
@@ -64,6 +65,9 @@
     <PackageReference Include="Microsoft.Extensions.Caching.StackExchangeRedis" Version="9.0.10" />
     <PackageReference Include="SixLabors.ImageSharp" Version="3.1.11" />
     <PackageReference Include="SkiaSharp" Version="2.88.8" />
+    <PackageReference Include="MaxRev.Gdal.Core" Version="3.13.4.700" />
+    <PackageReference Include="MaxRev.Gdal.WindowsRuntime.Minimal" Version="3.13.4.700" />
+    <PackageReference Include="MaxRev.Gdal.LinuxRuntime.Minimal" Version="3.13.4.700" />
     <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" Version="2.88.8" />
     <PackageReference Include="SkiaSharp.NativeAssets.Win32" Version="2.88.8" />
    
