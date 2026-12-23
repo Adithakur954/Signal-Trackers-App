@@ -48,11 +48,12 @@ namespace SignalTracker.Services.ZipImport
             if (userId <= 0)
                 throw new InvalidOperationException("Unable to resolve logged-in user.");
 
-            var companyId = await _db.tbl_user
+            var uploadUser = await _db.tbl_user
                 .AsNoTracking()
                 .Where(x => x.id == userId)
-                .Select(x => x.company_id ?? 0)
+                .Select(x => new { CompanyId = x.company_id ?? 0, x.country_code })
                 .FirstOrDefaultAsync(cancellationToken);
+            var companyId = uploadUser?.CompanyId ?? 0;
 
             var targetSessionId = await ResolveSessionAsync(userId, sessionId, notes, cancellationToken);
             summary.SessionId = targetSessionId;
@@ -77,7 +78,7 @@ namespace SignalTracker.Services.ZipImport
 
                 using var zipStream = new FileStream(tempZipPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 128, useAsync: true);
                 using var archive = new ZipArchive(zipStream, ZipArchiveMode.Read, leaveOpen: false);
-                var videoSummary = SessionVideoLogImport.Read(archive, cancellationToken);
+                var videoSummary = SessionVideoLogImport.Read(archive, cancellationToken, uploadUser?.country_code);
 
                 var offlineRadioMetrics = new NetworkLogOfflineRadioMetrics();
                 foreach (var payload in archive.Entries.Where(entry => NetworkLogOfflineRadioMetrics.IsPayloadFile(entry.Name)))

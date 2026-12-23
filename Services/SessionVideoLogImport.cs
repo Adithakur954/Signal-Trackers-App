@@ -19,13 +19,15 @@ internal static class SessionVideoLogImport
     public static bool IsVideoFile(string name) =>
         name.EndsWith(".csv", StringComparison.OrdinalIgnoreCase) &&
         (name.StartsWith("Video_", StringComparison.OrdinalIgnoreCase) ||
-         name.StartsWith("VideoStreams_", StringComparison.OrdinalIgnoreCase));
+         name.StartsWith("VideoStreams_", StringComparison.OrdinalIgnoreCase) ||
+         SocialVideoLogDetails.IsSocialFile(name));
 
-    public static VideoImportData? Read(ZipArchive archive, CancellationToken ct = default)
+    public static VideoImportData? Read(ZipArchive archive, CancellationToken ct = default, string? captureRegion = null)
     {
         var samples = new List<Sample>();
         var streams = new List<StreamRequest>();
-        foreach (var entry in archive.Entries.Where(entry => IsVideoFile(entry.Name) && entry.Length > 0))
+        foreach (var entry in archive.Entries.Where(entry => IsVideoFile(entry.Name) &&
+                     !SocialVideoLogDetails.IsSocialFile(entry.Name) && entry.Length > 0))
         {
             using var reader = new StreamReader(entry.Open());
             using var csv = new CsvReader(reader, new CsvConfiguration(CultureInfo.InvariantCulture)
@@ -58,6 +60,7 @@ internal static class SessionVideoLogImport
         }
 
         if (samples.Count == 0) return null;
+        var socialLogs = SocialVideoLogDetails.Read(archive, captureRegion, ct);
         var tests = samples.GroupBy(sample => (sample.VideoId, sample.Source))
             .Select(group =>
             {
@@ -65,24 +68,36 @@ internal static class SessionVideoLogImport
                     .ThenBy(sample => sample.Elapsed).ToArray();
                 var elapsed = rows.Max(sample => sample.Elapsed);
                 var stallSeconds = rows.Max(sample => sample.StallSeconds);
+                var recordedStallCount = rows.Max(sample => sample.StallCount);
+                var social = socialLogs.Match(group.Key.Source, group.Key.VideoId,
+                    rows[0].Timestamp, rows[0].Elapsed);
+                var useSocialStalls = social?.StallMs != null &&
+                    (!recordedStallCount.HasValue || social.StallCount >= recordedStallCount);
                 var requests = streams.Where(stream => stream.VideoId == group.Key.VideoId).ToArray();
                 return new
                 {
                     summary_origin = "video_csv",
                     video_id = group.Key.VideoId,
                     source = group.Key.Source,
-                    mos_est = rows.LastOrDefault(sample => sample.Mos.HasValue)?.Mos,
-                    mos_method = "Final recorded video_mos_est from the uploaded video log.",
+                    mos_est = social?.Mos ?? rows.LastOrDefault(sample => sample.Mos.HasValue)?.Mos,
+                    mos_method = social?.Mos != null ? "Final recorded VIDEO_TEST_RESULT MOS estimate."
+                        : "Final recorded video_mos_est from the uploaded video log.",
                     quality_reported = rows.Any(sample => sample.Quality.Length > 0),
                     quality = rows.LastOrDefault(sample => sample.Quality.Length > 0)?.Quality,
-                    time_to_first_frame_ms = (double?)null,
-                    played_ms = (double?)null,
-                    observed_elapsed_ms = elapsed * 1000,
-                    stall_count = rows.Max(sample => sample.StallCount),
-                    stall_ms = stallSeconds * 1000,
-                    longest_stall_ms = (double?)null,
-                    stall_ratio = elapsed > 0 && stallSeconds.HasValue ? stallSeconds / elapsed : null,
-                    completed = (bool?)null,
+                    time_to_first_frame_ms = social?.FirstFrameMs,
+                    played_ms = useSocialStalls ? social?.PlayedMs : null,
+                    played_ms_method = useSocialStalls && social?.PlayedMs != null
+                        ? "Observed test time minus measured first-frame and stall times." : null,
+                    observed_elapsed_ms = social?.ObservedElapsedMs ?? elapsed * 1000,
+                    stall_count = useSocialStalls ? social?.StallCount : recordedStallCount,
+                    stall_ms = useSocialStalls ? social?.StallMs : stallSeconds * 1000,
+                    longest_stall_ms = useSocialStalls ? social?.LongestStallMs : null,
+                    stall_ratio = useSocialStalls && social?.StallRatio != null ? social.StallRatio
+                        : elapsed > 0 && stallSeconds.HasValue ? stallSeconds / elapsed : null,
+                    stalls = social?.Stalls,
+                    stall_timestamp_basis = social?.StallTimestampBasis,
+                    completed = social?.Completed,
+                    completion_basis = social?.Completed == true ? "Final VIDEO_TEST_RESULT event recorded." : null,
                     duration_s = (double?)null,
                     loaded_fraction = (double?)null,
                     sample_count = rows.Length,

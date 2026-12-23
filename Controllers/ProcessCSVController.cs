@@ -809,7 +809,12 @@ public IActionResult UploadSitePrediction(
                         if (fileType == 1)
                         {
                             using var videoArchive = ZipFile.OpenRead(directorypath);
-                            videoSummary = SessionVideoLogImport.Read(videoArchive);
+                            var videoUserId = uploadedByUserId > 0 ? uploadedByUserId : cf.UserId;
+                            var captureRegion = videoArchive.Entries.Any(entry => SessionVideoLogImport.IsVideoFile(entry.Name))
+                                ? db.tbl_user.AsNoTracking().Where(user => user.id == videoUserId)
+                                    .Select(user => user.country_code).FirstOrDefault()
+                                : null;
+                            videoSummary = SessionVideoLogImport.Read(videoArchive, captureRegion: captureRegion);
                         }
                         if (offlineRadioMetrics != null)
                             foreach (var payload in Directory.EnumerateFiles(extractpath, "*.ndjson", SearchOption.AllDirectories)
