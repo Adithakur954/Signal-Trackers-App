@@ -78,6 +78,7 @@ namespace SignalTracker.Controllers
             "networklog:v40:*",
             "networklog:v41:*",
             "networklog:v42:*",
+            "networklog:v43:*",
             "latlon:dist:*",
             "n78_simple_kpi:*",
             "n78_neighbours:*",
@@ -7001,7 +7002,7 @@ private async Task<NetworkLogFullResponse> BuildNetworkLogPageCacheAsync(
             connString, whereClause, dataVersion,
             parameters = parameters.OrderBy(pair => pair.Key, StringComparer.Ordinal)
         });
-        var summaryCacheKey = "networklog:v42:summary:" +
+        var summaryCacheKey = "networklog:v43:summary:" +
             Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(summaryIdentity)));
         var cachedSummary = await NetworkLogSummaries.GetOrCreateAsync(summaryCacheKey, _redis, async () =>
         {
@@ -7892,7 +7893,7 @@ private string BuildNetworkLogCacheKey(
         : "no_project";
     string versionKey = NormalizeCacheKeyPart(dataVersion);
 
-    return $"networklog:v42:{GetProjectListCacheScope()}:{sortedSessionIds}:{providerKey}:{networkTypeKey}:{fromKey}:{toKey}:{projectKey}:{versionKey}";
+    return $"networklog:v43:{GetProjectListCacheScope()}:{sortedSessionIds}:{providerKey}:{networkTypeKey}:{fromKey}:{toKey}:{projectKey}:{versionKey}";
 }
 
 private static string CleanProviderDisplayName(string value)
@@ -7973,6 +7974,7 @@ private static bool TryParseNetworkLogExtraJson(string? raw, out JsonDocument do
 
     var hasCaptured = TryGetPropertyIgnoreCase(doc.RootElement, "network_log_fields", out var captured)
         && captured.ValueKind == JsonValueKind.Object;
+    var hasVideoSamples = TryGetPropertyIgnoreCase(doc.RootElement, "video_test_samples", out var videoSamples);
     var aliases = new[]
     {
         ("ps_app_dl_mbps", "PS App DL (Mbps)"),
@@ -7986,7 +7988,7 @@ private static bool TryParseNetworkLogExtraJson(string? raw, out JsonDocument do
         ("pusch_tx", "PUSCH Tx (dBm)")
     };
     var rootElement = doc.RootElement;
-    if (!hasCaptured && !aliases.Any(alias => TryGetPropertyIgnoreCase(rootElement, alias.Item2, out _))
+    if (!hasCaptured && !hasVideoSamples && !aliases.Any(alias => TryGetPropertyIgnoreCase(rootElement, alias.Item2, out _))
         && !NetworkLogRadioMetrics.HasMetrics(rootElement))
         return true;
 
@@ -8011,6 +8013,19 @@ private static bool TryParseNetworkLogExtraJson(string? raw, out JsonDocument do
 
     if (hasCaptured)
         fields.Remove("network_log_fields");
+
+    // The raw samples remain in MySQL. Plotting uses the flattened fields
+    // associated with the latest measurement at the network-log timestamp.
+    if (fields.Remove("video_test_samples"))
+    {
+        if (videoSamples.ValueKind == JsonValueKind.Array)
+        {
+            var latest = videoSamples.EnumerateArray().LastOrDefault(sample => sample.ValueKind == JsonValueKind.Object);
+            if (latest.ValueKind == JsonValueKind.Object)
+                foreach (var property in latest.EnumerateObject())
+                    Fill(property.Name, property.Value);
+        }
+    }
 
     NetworkLogRadioMetrics.NormalizeApiFields(fields);
 

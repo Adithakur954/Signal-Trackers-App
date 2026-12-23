@@ -251,6 +251,21 @@ internal static class NetworkLogCacheRegression
         var generic = new MapViewController.NetworkLogCacheRow { extra_json = """{"network_log_fields":{"DL THPT":"25.27","UL THPT":"0.18"}}""" };
         method.Invoke(null, new object[] { generic });
         Check(generic.dl_tpt == "25.27" && generic.ul_tpt == "0.18", "Generic CSV throughput must remain available without PS App fields");
+        var video = new MapViewController.NetworkLogCacheRow
+        {
+            extra_json = """{"video_mos_est":5,"video_stall_count":0,"video_test_samples":[{"video_mos_est":4,"video_elapsed_s":1},{"video_mos_est":5,"video_elapsed_s":2}],"rsrp":-80}"""
+        };
+        method.Invoke(null, new object[] { video });
+        using (var projected = JsonDocument.Parse(video.extra_json))
+        {
+            Check(!projected.RootElement.TryGetProperty("video_test_samples", out _)
+                && !video.extra_json_data.ContainsKey("video_test_samples")
+                && projected.RootElement.GetProperty("video_mos_est").GetDouble() == 5
+                && projected.RootElement.GetProperty("video_stall_count").GetInt32() == 0
+                && projected.RootElement.GetProperty("video_elapsed_s").GetInt32() == 2
+                && projected.RootElement.GetProperty("rsrp").GetInt32() == -80,
+                "Video plotting fields must have flat names while preserving the current measurements.");
+        }
         foreach (var raw in new[]
         {
             """{"ps_app_dl_mbps":10,"ps_app_ul_mbps":0,"pusch_tx":"2 dBm"}""",
