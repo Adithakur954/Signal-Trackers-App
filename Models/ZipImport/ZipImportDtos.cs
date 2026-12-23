@@ -14,6 +14,8 @@ namespace SignalTracker.Models.ZipImport
         public long NetworkLogInserted { get; set; }
         public long NetworkLogBlerUpdated { get; set; }
         public long NetworkLogUlRetxUpdated { get; set; }
+        public bool VideoSummarySaved { get; set; }
+        public int VideoNetworkRowsUpdated { get; set; }
         public long NetworkNeighbourInserted { get; set; }
         public long SubSessionInserted { get; set; }
         public long CsPayloadRows { get; set; }

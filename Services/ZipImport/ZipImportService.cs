@@ -77,6 +77,7 @@ namespace SignalTracker.Services.ZipImport
 
                 using var zipStream = new FileStream(tempZipPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 128, useAsync: true);
                 using var archive = new ZipArchive(zipStream, ZipArchiveMode.Read, leaveOpen: false);
+                var videoSummary = SessionVideoLogImport.Read(archive, cancellationToken);
 
                 var offlineRadioMetrics = new NetworkLogOfflineRadioMetrics();
                 foreach (var payload in archive.Entries.Where(entry => NetworkLogOfflineRadioMetrics.IsPayloadFile(entry.Name)))
@@ -88,6 +89,12 @@ namespace SignalTracker.Services.ZipImport
                 foreach (var entry in archive.Entries)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+
+                    if (SessionVideoLogImport.IsVideoFile(entry.Name))
+                    {
+                        summary.FilesProcessed++;
+                        continue;
+                    }
 
                     var isNetworkLogEntry = IsNetworkLogEntry(entry);
                     var isWifiPlotEntry = entry.Length > 0 && WifiPlotCsv.IsFile(entry.Name);
@@ -160,10 +167,23 @@ namespace SignalTracker.Services.ZipImport
                 await FlushNeighbourBatchAsync(neighbourBatch, summary, cancellationToken);
                 await FlushSubSessionsAsync(pendingSubSessions.Values, existingSubSessionIds, summary, cancellationToken);
                 await UpdateSessionBoundsAsync(targetSessionId, bounds, cancellationToken);
+                if (videoSummary != null)
+                {
+                    var saved = await SessionVideoLogImport.SaveAsync(_db.Database.GetDbConnection(),
+                        _db.Database.CurrentTransaction?.GetDbTransaction(), targetSessionId, userId,
+                        videoSummary.Summary, cancellationToken);
+                    summary.VideoSummarySaved = saved;
+                    if (!saved)
+                        summary.Errors.Add("Video testing summary could not be saved for this session.");
+                    else
+                        summary.VideoNetworkRowsUpdated = await SessionVideoLogImport.SaveNetworkSamplesAsync(
+                            _db.Database.GetDbConnection(), _db.Database.CurrentTransaction?.GetDbTransaction(),
+                            targetSessionId, userId, videoSummary, cancellationToken);
+                }
                 AddSubSessionWarnings(summary);
 
                 summary.Success = summary.Errors.Count == 0 || summary.NetworkLogInserted > 0 || summary.NetworkLogBlerUpdated > 0 || summary.NetworkLogUlRetxUpdated > 0
-                    || summary.NetworkNeighbourInserted > 0 || summary.SubSessionInserted > 0;
+                    || summary.NetworkNeighbourInserted > 0 || summary.SubSessionInserted > 0 || summary.VideoSummarySaved;
                 return summary;
             }
             finally

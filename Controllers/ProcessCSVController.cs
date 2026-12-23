@@ -800,11 +800,17 @@ public IActionResult UploadSitePrediction(
                     List<string> insightFiles = new();
 
                     var offlineRadioMetrics = fileType == 1 ? new NetworkLogOfflineRadioMetrics() : null;
+                    SessionVideoLogImport.VideoImportData? videoSummary = null;
                     bool isZipFile = IsValidZip(directorypath);
 
                     if (isZipFile)
                     {
                         (files, imageList) = ExtractZipAndSeparateFiles(directorypath, extractpath);
+                        if (fileType == 1)
+                        {
+                            using var videoArchive = ZipFile.OpenRead(directorypath);
+                            videoSummary = SessionVideoLogImport.Read(videoArchive);
+                        }
                         if (offlineRadioMetrics != null)
                             foreach (var payload in Directory.EnumerateFiles(extractpath, "*.ndjson", SearchOption.AllDirectories)
                                 .Where(path => NetworkLogOfflineRadioMetrics.IsPayloadFile(Path.GetFileName(path))))
@@ -836,6 +842,7 @@ public IActionResult UploadSitePrediction(
                         uploadedSuccessSheetList.Clear();
                         rowInserted = 0;
                         rowUpdated = 0;
+                        var videoSaved = false;
 
                         if (fileType == 1)
                             EnsureNetworkLogExtraJsonColumns();
@@ -936,7 +943,7 @@ public IActionResult UploadSitePrediction(
                                     var uploadCsvName = isZipFile
                                         ? Path.GetFileName(file)
                                         : Path.GetFileName(originalFileName);
-                                    if (IsColorSettingsCsv(uploadCsvName))
+                                    if (IsColorSettingsCsv(uploadCsvName) || SessionVideoLogImport.IsVideoFile(uploadCsvName))
                                     {
                                         continue;
                                     }
@@ -1007,6 +1014,20 @@ public IActionResult UploadSitePrediction(
 
                         if (fileType == 1 && sessionId > 0)
                         {
+                            if (videoSummary != null)
+                            {
+                                videoSaved = SessionVideoLogImport.SaveAsync(db.Database.GetDbConnection(),
+                                    outerTx?.GetDbTransaction(), sessionId,
+                                    uploadedByUserId > 0 ? uploadedByUserId : cf.UserId, videoSummary.Summary)
+                                    .GetAwaiter().GetResult();
+                                if (!videoSaved)
+                                    allErrorList.Add("Video testing summary could not be saved for this session.");
+                                else
+                                    SessionVideoLogImport.SaveNetworkSamplesAsync(db.Database.GetDbConnection(),
+                                        outerTx?.GetDbTransaction(), sessionId,
+                                        uploadedByUserId > 0 ? uploadedByUserId : cf.UserId, videoSummary)
+                                        .GetAwaiter().GetResult();
+                            }
                             var l3Rows = CountSessionUploadRows("tbl_l3_log", sessionId, excelID);
                             var eventRows = CountSessionUploadRows("tbl_event_log", sessionId, excelID);
                             if (l3Rows > 0 || eventRows > 0)
@@ -1024,7 +1045,7 @@ public IActionResult UploadSitePrediction(
                                 // commit valid rows even if another bundled file had validation
                                 // errors. Otherwise one bad CSV in the ZIP rolls back all valid
                                 // L3/Event/Network rows and the UI shows "Failed" with no data.
-                                var hasPersistedRows = sessionId > 0 && HasSessionUploadRows(sessionId, excelID);
+                                var hasPersistedRows = sessionId > 0 && (videoSaved || HasSessionUploadRows(sessionId, excelID));
                                 if (sessionId > 0 && hasPersistedRows)
                                 {
                                     outerTx.Commit();
