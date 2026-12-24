@@ -80,6 +80,8 @@ namespace SignalTracker.Controllers
             "networklog:v42:*",
             "networklog:v43:*",
             "networklog:v44:*",
+            "networklog:v45:*",
+            "networklog:v46:*",
             "latlon:dist:*",
             "n78_simple_kpi:*",
             "n78_neighbours:*",
@@ -6513,6 +6515,13 @@ public class MapFilter1
     public int? cursor_id { get; set; }
     public bool include_summary { get; set; } = true;
 
+    internal MapFilter1 WithoutProject()
+    {
+        var copy = (MapFilter1)MemberwiseClone();
+        copy.project_id = null;
+        return copy;
+    }
+
     public string? GetRawSessionIds()
     {
         return new[] { session_ids, sessionIds, GetExtensionString("session_Ids"), sessionId }
@@ -6900,7 +6909,7 @@ private async Task<JsonResult> GetNetworkLogCore(MapFilter1 filters)
     {
         var limit = Math.Min(Math.Max(filters.limit, 1), 50000);
         var page = filters.page <= 0 ? 1 : filters.page;
-        var pageOffset = (page - 1) * limit;
+        var pageOffset = checked((page - 1) * limit);
         var forceRefresh = filters.force_refresh || filters.ForceRefresh;
         var cursorKey = filters.cursor_timestamp.HasValue && filters.cursor_id.HasValue && filters.cursor_id.Value > 0
             ? $":cursor:{filters.cursor_timestamp.Value.Ticks}:{filters.cursor_id.Value}"
@@ -6918,7 +6927,7 @@ private async Task<JsonResult> GetNetworkLogCore(MapFilter1 filters)
             IsolationLevel.RepeatableRead, HttpContext.RequestAborted);
         // Retain the authoritative version read: inserts must be visible immediately.
         var versionWatch = Stopwatch.StartNew();
-        string dataVersion = await GetNetworkLogDataVersionAsync(
+        var (dataVersion, matchingRows) = await GetNetworkLogDataVersionAsync(
             connString,
             sessionIds,
             providerNormalized,
@@ -6926,6 +6935,16 @@ private async Task<JsonResult> GetNetworkLogCore(MapFilter1 filters)
             readConnection,
             readTransaction
         );
+        // Resolve the legacy empty-project fallback against the entire selection.
+        // An exhausted page or cursor must never switch to a wider set of rows.
+        var pageFilters = filters;
+        if (matchingRows == 0 && filters.project_id is > 0)
+        {
+            pageFilters = filters.WithoutProject();
+            (dataVersion, matchingRows) = await GetNetworkLogDataVersionAsync(
+                connString, sessionIds, providerNormalized, pageFilters, readConnection, readTransaction);
+            dataVersion = "fallback-" + dataVersion;
+        }
         Response.Headers["X-Data-Version-Ms"] = versionWatch.ElapsedMilliseconds.ToString(CultureInfo.InvariantCulture);
 
         string cacheKey = BuildNetworkLogCacheKey(
@@ -6940,10 +6959,28 @@ private async Task<JsonResult> GetNetworkLogCore(MapFilter1 filters)
         var databaseScope = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(connString)));
         string pageCacheKey = $"{cacheKey}:db:{databaseScope}:page:{page}:limit:{limit}{cursorKey}{summaryKey}";
         var cacheWatch = Stopwatch.StartNew();
+        // Derive the final page and total from the same repeatable-read snapshot.
+        var pageLimit = cursorKey.Length == 0
+            ? (int)Math.Clamp(matchingRows - pageOffset, 0L, limit)
+            : limit;
+        var total = checked((int)matchingRows);
+        async Task<NetworkLogFullResponse> LoadPageAsync()
+        {
+            var result = await BuildNetworkLogPageCacheAsync(connString, sessionIds, providerNormalized,
+                pageFilters, pageLimit, pageOffset, dataVersion, readConnection, readTransaction);
+            if (cursorKey.Length == 0 && result.data.Count != pageLimit)
+                throw new InvalidOperationException("Network log page does not match the database snapshot.");
+            result.TotalCount = total;
+            return result;
+        }
         var cached = await NetworkLogPages.GetOrCreateAsync(pageCacheKey, _redis,
-            () => BuildNetworkLogPageCacheAsync(connString, sessionIds, providerNormalized,
-                filters, limit, pageOffset, dataVersion, readConnection, readTransaction),
-            model => model.data.Count, forceRefresh);
+            LoadPageAsync, model => model.data.Count, forceRefresh);
+        if (cached.Hit && (cached.Value.DataVersion != dataVersion || cached.Value.TotalCount != total ||
+            (cursorKey.Length == 0 && cached.Value.data.Count != pageLimit)))
+        {
+            cached = await NetworkLogPages.GetOrCreateAsync(pageCacheKey, _redis,
+                LoadPageAsync, model => model.data.Count, true);
+        }
         await readTransaction.CommitAsync(HttpContext.RequestAborted);
         Response.Headers["X-Read-Isolation"] = "REPEATABLE-READ";
         var cacheState = forceRefresh ? "BYPASS" : cached.Hit ? "HIT" : "MISS";
@@ -6981,86 +7018,62 @@ private async Task<NetworkLogFullResponse> BuildNetworkLogPageCacheAsync(
 {
     var includeSummary = filters.include_summary && filters.page <= 1;
 
-    async Task<NetworkLogFullResponse> FetchPageAsync(MapFilter1 activeFilters)
+    var (whereClause, parameters) = await BuildSqlWhereAsync(sessionIds, provider, filters);
+
+    if (!includeSummary)
     {
-        var (whereClause, parameters) = await BuildSqlWhereAsync(sessionIds, provider, activeFilters);
-
-        if (!includeSummary)
-        {
-            return new NetworkLogFullResponse
-            {
-                data = await GetMainDataOnlyRaw(readConnection, readTransaction, activeFilters, limit, pageOffset, whereClause, parameters),
-                app_summary = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase),
-                io_summary = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase),
-                tpt_volume = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase),
-                TotalCount = 0,
-                Sessions = new List<SessionCountDto>(),
-                CachedAt = DateTime.UtcNow,
-                DataVersion = dataVersion
-            };
-        }
-
-        var summaryIdentity = System.Text.Json.JsonSerializer.Serialize(new
-        {
-            connString, whereClause, dataVersion,
-            parameters = parameters.OrderBy(pair => pair.Key, StringComparer.Ordinal)
-        });
-        var summaryCacheKey = "networklog:v44:summary:" +
-            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(summaryIdentity)));
-        var cachedSummary = await NetworkLogSummaries.GetOrCreateAsync(summaryCacheKey, _redis, async () =>
-        {
-            // One connection/transaction is deliberate: concurrent connections can
-            // observe different commits (or dirty rows during a failed import).
-            var apps = await GetAppSummaryRaw(readConnection, readTransaction, whereClause, parameters);
-            var stats = await GetCombinedStatsRaw(readConnection, readTransaction, whereClause, parameters);
-            return new NetworkLogFullResponse
-            {
-                app_summary = apps,
-                io_summary = stats.IoSummary,
-                tpt_volume = stats.Volume,
-                TotalCount = (int)stats.Sessions.Sum(x => x.Count),
-                Sessions = stats.Sessions,
-                CachedAt = DateTime.UtcNow,
-                DataVersion = dataVersion
-            };
-        }, _ => 1, filters.force_refresh || filters.ForceRefresh);
-        var summary = cachedSummary.Value;
-        var data = await GetMainDataOnlyRaw(readConnection, readTransaction,
-            activeFilters, limit, pageOffset, whereClause, parameters);
-
         return new NetworkLogFullResponse
         {
-            data = data,
-            app_summary = summary.app_summary,
-            io_summary = summary.io_summary,
-            tpt_volume = summary.tpt_volume,
-            TotalCount = summary.TotalCount,
-            Sessions = summary.Sessions,
+            data = await GetMainDataOnlyRaw(readConnection, readTransaction, filters, limit, pageOffset, whereClause, parameters),
+            app_summary = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase),
+            io_summary = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase),
+            tpt_volume = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase),
+            TotalCount = 0,
+            Sessions = new List<SessionCountDto>(),
             CachedAt = DateTime.UtcNow,
             DataVersion = dataVersion
         };
     }
 
-    var cacheModel = await FetchPageAsync(filters);
-
-    if (cacheModel.data.Count == 0 && filters.project_id.HasValue && filters.project_id.Value > 0)
+    var summaryIdentity = System.Text.Json.JsonSerializer.Serialize(new
     {
-        var fallbackFilters = new MapFilter1
+        connString, whereClause, dataVersion,
+        parameters = parameters.OrderBy(pair => pair.Key, StringComparer.Ordinal)
+    });
+    var summaryCacheKey = "networklog:v44:summary:" +
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(summaryIdentity)));
+    var cachedSummary = await NetworkLogSummaries.GetOrCreateAsync(summaryCacheKey, _redis, async () =>
+    {
+        // One connection/transaction is deliberate: concurrent connections can
+        // observe different commits (or dirty rows during a failed import).
+        var apps = await GetAppSummaryRaw(readConnection, readTransaction, whereClause, parameters);
+        var stats = await GetCombinedStatsRaw(readConnection, readTransaction, whereClause, parameters);
+        return new NetworkLogFullResponse
         {
-            session_ids = filters.session_ids,
-            page = filters.page,
-            limit = filters.limit,
-            NetworkType = filters.NetworkType,
-            StartDate = filters.StartDate,
-            EndDate = filters.EndDate,
-            project_id = null,
-            cursor_timestamp = filters.cursor_timestamp,
-            cursor_id = filters.cursor_id
+            app_summary = apps,
+            io_summary = stats.IoSummary,
+            tpt_volume = stats.Volume,
+            TotalCount = (int)stats.Sessions.Sum(x => x.Count),
+            Sessions = stats.Sessions,
+            CachedAt = DateTime.UtcNow,
+            DataVersion = dataVersion
         };
-        cacheModel = await FetchPageAsync(fallbackFilters);
-    }
+    }, _ => 1, filters.force_refresh || filters.ForceRefresh);
+    var summary = cachedSummary.Value;
+    var data = await GetMainDataOnlyRaw(readConnection, readTransaction,
+        filters, limit, pageOffset, whereClause, parameters);
 
-    return cacheModel;
+    return new NetworkLogFullResponse
+    {
+        data = data,
+        app_summary = summary.app_summary,
+        io_summary = summary.io_summary,
+        tpt_volume = summary.tpt_volume,
+        TotalCount = summary.TotalCount,
+        Sessions = summary.Sessions,
+        CachedAt = DateTime.UtcNow,
+        DataVersion = dataVersion
+    };
 }
 
 private static object ToNetworkLogResponseObject(
@@ -7819,7 +7832,7 @@ private async Task EnsureHotspotTableAsync(string connString)
     }
 }
 
-private async Task<string> GetNetworkLogDataVersionAsync(
+private async Task<(string Version, long Count)> GetNetworkLogDataVersionAsync(
     string connString,
     List<long> sessionIds,
     string? provider,
@@ -7828,11 +7841,11 @@ private async Task<string> GetNetworkLogDataVersionAsync(
     MySqlTransaction transaction)
 {
     if (sessionIds == null || sessionIds.Count == 0 || string.IsNullOrWhiteSpace(connString))
-        return "empty";
+        return ("empty", 0);
 
     var (whereClause, parameters) = await BuildSqlWhereAsync(sessionIds, provider, filters);
 
-    async Task<string> ReadVersionAsync(bool includeUpdatedAt)
+    async Task<(string Version, long Count)> ReadVersionAsync(bool includeUpdatedAt)
     {
         using var cmd = conn.CreateCommand();
         cmd.Transaction = transaction;
@@ -7859,13 +7872,13 @@ private async Task<string> GetNetworkLogDataVersionAsync(
 
         using var reader = await cmd.ExecuteReaderAsync();
         if (!await reader.ReadAsync())
-            return "0-0-0-0";
+            return ("0-0-0-0", 0);
 
         var count = Convert.ToInt64(reader["row_count"], CultureInfo.InvariantCulture);
         var maxId = Convert.ToInt64(reader["max_id"], CultureInfo.InvariantCulture);
         var maxUpdatedAt = Convert.ToInt64(reader["max_updated_at"], CultureInfo.InvariantCulture);
         var maxTimestamp = Convert.ToInt64(reader["max_timestamp"], CultureInfo.InvariantCulture);
-        return $"{count}-{maxId}-{maxUpdatedAt}-{maxTimestamp}";
+        return ($"{count}-{maxId}-{maxUpdatedAt}-{maxTimestamp}", count);
     }
 
     try
@@ -7898,7 +7911,7 @@ private string BuildNetworkLogCacheKey(
         : "no_project";
     string versionKey = NormalizeCacheKeyPart(dataVersion);
 
-    return $"networklog:v44:{GetProjectListCacheScope()}:{sortedSessionIds}:{providerKey}:{networkTypeKey}:{fromKey}:{toKey}:{projectKey}:{versionKey}";
+    return $"networklog:v46:{GetProjectListCacheScope()}:{sortedSessionIds}:{providerKey}:{networkTypeKey}:{fromKey}:{toKey}:{projectKey}:{versionKey}";
 }
 
 private static string CleanProviderDisplayName(string value)
