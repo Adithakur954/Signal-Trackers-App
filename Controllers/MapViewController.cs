@@ -79,6 +79,7 @@ namespace SignalTracker.Controllers
             "networklog:v41:*",
             "networklog:v42:*",
             "networklog:v43:*",
+            "networklog:v44:*",
             "latlon:dist:*",
             "n78_simple_kpi:*",
             "n78_neighbours:*",
@@ -6909,7 +6910,9 @@ private async Task<JsonResult> GetNetworkLogCore(MapFilter1 filters)
         string? providerNormalized = null;
         Response.Headers["X-Cache"] = forceRefresh ? "BYPASS" : "MISS";
 
-        await using var readConnection = new MySqlConnection(connString);
+        // Network log pages include large JSON columns. Compress the database wire traffic.
+        var readConnectionString = new MySqlConnectionStringBuilder(connString) { UseCompression = true };
+        await using var readConnection = new MySqlConnection(readConnectionString.ConnectionString);
         await readConnection.OpenAsync(HttpContext.RequestAborted);
         await using var readTransaction = await readConnection.BeginTransactionAsync(
             IsolationLevel.RepeatableRead, HttpContext.RequestAborted);
@@ -7002,7 +7005,7 @@ private async Task<NetworkLogFullResponse> BuildNetworkLogPageCacheAsync(
             connString, whereClause, dataVersion,
             parameters = parameters.OrderBy(pair => pair.Key, StringComparer.Ordinal)
         });
-        var summaryCacheKey = "networklog:v43:summary:" +
+        var summaryCacheKey = "networklog:v44:summary:" +
             Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(summaryIdentity)));
         var cachedSummary = await NetworkLogSummaries.GetOrCreateAsync(summaryCacheKey, _redis, async () =>
         {
@@ -7277,6 +7280,17 @@ private async Task<List<NetworkLogCacheRow>> GetMainDataOnlyRaw(
 {
     var whereClause = baseWhereClause;
     var parameters = new Dictionary<string, object>(baseParameters);
+    string providerIndexHint;
+    using (var indexCommand = new MySqlCommand(@"
+        SELECT EXISTS (
+            SELECT 1 FROM information_schema.statistics
+            WHERE table_schema = DATABASE() AND table_name = 'tbl_network_log'
+              AND index_name = 'idx_networklog_session_lat_lon'
+        )", conn, transaction))
+    {
+        providerIndexHint = Convert.ToInt32(await indexCommand.ExecuteScalarAsync(), CultureInfo.InvariantCulture) == 1
+            ? "FORCE INDEX (idx_networklog_session_lat_lon)" : "";
+    }
     const string cleanedShortTemplate = "NULLIF(TRIM(BOTH CHAR(39) FROM TRIM(BOTH '\"\"' FROM TRIM({0}.m_alpha_short))), '')";
     const string cleanedLongTemplate = "NULLIF(TRIM(BOTH CHAR(39) FROM TRIM(BOTH '\"\"' FROM TRIM({0}.m_alpha_long))), '')";
     const string techKeyTemplate = @"
@@ -7299,7 +7313,7 @@ private async Task<List<NetworkLogCacheRow>> GetMainDataOnlyRaw(
                 {bpLong},
                 (
                     SELECT {srcShort}
-                    FROM tbl_network_log src
+                    FROM tbl_network_log src {providerIndexHint}
                     WHERE src.session_id = bp.session_id
                       AND src.id < bp.id
                       AND src.lat <=> bp.lat
@@ -7311,7 +7325,7 @@ private async Task<List<NetworkLogCacheRow>> GetMainDataOnlyRaw(
                 ),
                 (
                     SELECT {srcShort}
-                    FROM tbl_network_log src
+                    FROM tbl_network_log src {providerIndexHint}
                     WHERE src.session_id = bp.session_id
                       AND src.id > bp.id
                       AND src.lat <=> bp.lat
@@ -7323,7 +7337,7 @@ private async Task<List<NetworkLogCacheRow>> GetMainDataOnlyRaw(
                 ),
                 (
                     SELECT {srcLong}
-                    FROM tbl_network_log src
+                    FROM tbl_network_log src {providerIndexHint}
                     WHERE src.session_id = bp.session_id
                       AND src.id < bp.id
                       AND src.lat <=> bp.lat
@@ -7335,7 +7349,7 @@ private async Task<List<NetworkLogCacheRow>> GetMainDataOnlyRaw(
                 ),
                 (
                     SELECT {srcLong}
-                    FROM tbl_network_log src
+                    FROM tbl_network_log src {providerIndexHint}
                     WHERE src.session_id = bp.session_id
                       AND src.id > bp.id
                       AND src.lat <=> bp.lat
@@ -7357,13 +7371,7 @@ private async Task<List<NetworkLogCacheRow>> GetMainDataOnlyRaw(
 
     string sql = $@"
         WITH base_page AS (
-            SELECT
-                id, session_id, timestamp, lat, lon, battery, Speed, level, apps, num_cells,
-                network, m_alpha_short, m_alpha_long,
-                pci, rssi, rsrp, rsrq, sinr, mos, jitter, latency, tac,
-                packet_loss, dl_tpt, ul_tpt, band, image_path,
-                indoor_outdoor, nodeb_id, cell_id,
-                primary_cell_info_1, earfcn, extra_json, direction, ta, channel
+            SELECT id, timestamp
             FROM tbl_network_log
             WHERE {dataWhereClause}
             ORDER BY timestamp, id
@@ -7391,8 +7399,9 @@ private async Task<List<NetworkLogCacheRow>> GetMainDataOnlyRaw(
                 ELSE 'network'
             END AS connection_type,
             bp.primary_cell_info_1, bp.earfcn, bp.extra_json, bp.direction, bp.ta, bp.channel
-        FROM base_page bp
-        ORDER BY bp.timestamp, bp.id;";
+        FROM base_page selected
+        JOIN tbl_network_log bp ON bp.id = selected.id
+        ORDER BY selected.timestamp, selected.id;";
 
     var rows = new List<NetworkLogCacheRow>();
     using var cmd = new MySqlCommand(sql, conn, transaction);
@@ -7567,19 +7576,16 @@ private async Task<CombinedStatsDto> GetCombinedStatsRaw(
 {
     var parameters = new Dictionary<string, object>(baseParameters);
 
-    // Multi-Statement Query
+    // Aggregate once at the session/environment grain, then combine the groups.
     string sql = $@"
-        -- 1. Volume
-        SELECT MAX(total_rx_kb + 0) - MIN(total_rx_kb + 0), MAX(total_tx_kb + 0) - MIN(total_tx_kb + 0) 
-        FROM tbl_network_log WHERE {whereClause};
-
-        -- 2. IO Summary
-        SELECT indoor_outdoor, COUNT(CASE WHEN dl_tpt IS NOT NULL AND dl_tpt != '' THEN 1 END), COUNT(CASE WHEN ul_tpt IS NOT NULL AND ul_tpt != '' THEN 1 END) 
-        FROM tbl_network_log WHERE {whereClause} GROUP BY indoor_outdoor;
-
-        -- 3. Session Counts
-        SELECT session_id, COUNT(*) 
-        FROM tbl_network_log WHERE {whereClause} GROUP BY session_id;";
+        SELECT session_id, indoor_outdoor, COUNT(*),
+            COUNT(CASE WHEN dl_tpt IS NOT NULL AND dl_tpt != '' THEN 1 END),
+            COUNT(CASE WHEN ul_tpt IS NOT NULL AND ul_tpt != '' THEN 1 END),
+            MIN(total_rx_kb + 0), MAX(total_rx_kb + 0),
+            MIN(total_tx_kb + 0), MAX(total_tx_kb + 0)
+        FROM tbl_network_log
+        WHERE {whereClause}
+        GROUP BY session_id, indoor_outdoor;";
 
     var stats = new CombinedStatsDto();
     
@@ -7589,29 +7595,28 @@ private async Task<CombinedStatsDto> GetCombinedStatsRaw(
 
     using var rd = await cmd.ExecuteReaderAsync();
 
-    // Read 1: Volume
-    if (await rd.ReadAsync())
-    {
-        stats.Volume = new { 
-            dl_kb = rd.IsDBNull(0) ? 0 : rd.GetDouble(0), 
-            ul_kb = rd.IsDBNull(1) ? 0 : rd.GetDouble(1) 
-        };
-    }
-
-    // Read 2: IO Summary
-    await rd.NextResultAsync();
+    var sessionCounts = new Dictionary<long, int>();
+    var environments = new Dictionary<string, (int Input, int Output)>(StringComparer.OrdinalIgnoreCase);
+    double? rxMin = null, rxMax = null, txMin = null, txMax = null;
     while (await rd.ReadAsync())
     {
-        string env = rd.IsDBNull(0) ? "Unknown" : rd.GetString(0);
-        stats.IoSummary[env] = new { inputCount = rd.GetInt32(1), outputCount = rd.GetInt32(2) };
+        var sessionId = rd.GetInt64(0);
+        var environment = rd.IsDBNull(1) ? "Unknown" : rd.GetString(1);
+        sessionCounts[sessionId] = sessionCounts.GetValueOrDefault(sessionId) + rd.GetInt32(2);
+        var counts = environments.GetValueOrDefault(environment);
+        environments[environment] = (counts.Input + rd.GetInt32(3), counts.Output + rd.GetInt32(4));
+
+        if (!rd.IsDBNull(5)) rxMin = Math.Min(rxMin ?? double.PositiveInfinity, rd.GetDouble(5));
+        if (!rd.IsDBNull(6)) rxMax = Math.Max(rxMax ?? double.NegativeInfinity, rd.GetDouble(6));
+        if (!rd.IsDBNull(7)) txMin = Math.Min(txMin ?? double.PositiveInfinity, rd.GetDouble(7));
+        if (!rd.IsDBNull(8)) txMax = Math.Max(txMax ?? double.NegativeInfinity, rd.GetDouble(8));
     }
 
-    // Read 3: Session Counts
-    await rd.NextResultAsync();
-    while (await rd.ReadAsync())
-    {
-        stats.Sessions.Add(new SessionCountDto { SessionId = rd.GetInt64(0), Count = rd.GetInt32(1) });
-    }
+    stats.Volume = new { dl_kb = rxMax - rxMin ?? 0, ul_kb = txMax - txMin ?? 0 };
+    foreach (var entry in environments)
+        stats.IoSummary[entry.Key] = new { inputCount = entry.Value.Input, outputCount = entry.Value.Output };
+    foreach (var entry in sessionCounts.OrderBy(entry => entry.Key))
+        stats.Sessions.Add(new SessionCountDto { SessionId = entry.Key, Count = entry.Value });
 
     return stats;
 }
@@ -7893,7 +7898,7 @@ private string BuildNetworkLogCacheKey(
         : "no_project";
     string versionKey = NormalizeCacheKeyPart(dataVersion);
 
-    return $"networklog:v43:{GetProjectListCacheScope()}:{sortedSessionIds}:{providerKey}:{networkTypeKey}:{fromKey}:{toKey}:{projectKey}:{versionKey}";
+    return $"networklog:v44:{GetProjectListCacheScope()}:{sortedSessionIds}:{providerKey}:{networkTypeKey}:{fromKey}:{toKey}:{projectKey}:{versionKey}";
 }
 
 private static string CleanProviderDisplayName(string value)
@@ -8489,9 +8494,23 @@ private static void Backfill5GNetworkLogFields(List<NetworkLogCacheRow> rows)
     if (rows.Count == 0)
         return;
 
+    var nextAtLocation = new NetworkLogCacheRow?[rows.Count];
+    var byLocation = new Dictionary<(float? Lat, float? Lon), NetworkLogCacheRow>();
+    for (var index = rows.Count - 1; index >= 0; index--)
+    {
+        var row = rows[index];
+        var location = (row.lat, row.lon);
+        byLocation.TryGetValue(location, out nextAtLocation[index]);
+        byLocation[location] = row;
+    }
+
+    byLocation.Clear();
     for (var index = 0; index < rows.Count; index++)
     {
         var row = rows[index];
+        var location = (row.lat, row.lon);
+        byLocation.TryGetValue(location, out var previous);
+        byLocation[location] = row;
         if (!Is5GNetworkLogTechnology(row.network))
             continue;
 
@@ -8506,33 +8525,7 @@ private static void Backfill5GNetworkLogFields(List<NetworkLogCacheRow> rows)
         if (!needsShort && !needsLong)
             continue;
 
-        NetworkLogCacheRow? previous = null;
-        for (var scan = index - 1; scan >= 0; scan--)
-        {
-            var candidate = rows[scan];
-            if (candidate.lat == row.lat &&
-                candidate.lon == row.lon)
-            {
-                previous = candidate;
-                break;
-            }
-        }
-
-        NetworkLogCacheRow? next = null;
-        if ((needsShort && (previous == null || IsMissingNetworkLogValue(previous.m_alpha_short))) ||
-            (needsLong && (previous == null || IsMissingNetworkLogValue(previous.m_alpha_long))))
-        {
-            for (var scan = index + 1; scan < rows.Count; scan++)
-            {
-                var candidate = rows[scan];
-                if (candidate.lat == row.lat &&
-                    candidate.lon == row.lon)
-                {
-                    next = candidate;
-                    break;
-                }
-            }
-        }
+        var next = nextAtLocation[index];
 
         if (needsShort)
         {

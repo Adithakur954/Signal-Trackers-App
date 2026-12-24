@@ -129,7 +129,29 @@ internal static class NetworkLogCacheRegression
         }
         CheckJsonFallbackCalculations();
         CheckWifiFields();
+        Check5GProviderBackfill();
         Console.WriteLine("Network log cache: single build/write, version isolation, force refresh, expiry, invalidation, Redis fallback and JSON/calculation compatibility passed.");
+    }
+
+    private static void Check5GProviderBackfill()
+    {
+        var rows = new List<MapViewController.NetworkLogCacheRow>
+        {
+            new() { network = "5G", lat = 1, lon = 2 },
+            new() { network = "4G", lat = 3, lon = 4, m_alpha_long = "Other" },
+            new() { network = "4G", lat = 1, lon = 2, m_alpha_short = "Provider", m_alpha_long = "Provider Long" },
+            new() { network = "5G", lat = 1, lon = 2 },
+            new() { network = "5G", lat = 1, lon = 2 },
+            new() { network = "5G", lat = 9, lon = 9 }
+        };
+        typeof(MapViewController).GetMethod("Backfill5GNetworkLogFields", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, new object[] { rows });
+        foreach (var index in new[] { 0, 3, 4 })
+            Check(rows[index].m_alpha_short == "Provider" && rows[index].m_alpha_long == "Provider Long",
+                "5G fallback must use the nearest same-location provider, including an already backfilled row");
+        Check(string.IsNullOrEmpty(rows[5].m_alpha_short) && string.IsNullOrEmpty(rows[5].m_alpha_long),
+            "5G fallback must not borrow the provider from a different location");
+        Check(rows[1].m_alpha_long == "Other", "5G fallback changed a 4G row");
     }
 
     private static async Task CheckInvalidationDuringBuildAsync()
