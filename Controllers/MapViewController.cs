@@ -6997,7 +6997,7 @@ private async Task<JsonResult> GetNetworkLogCore(MapFilter1 filters)
         Response.Headers["X-Total-Ms"] = totalStopwatch.ElapsedMilliseconds.ToString();
         Response.Headers["X-Data-Version"] = dataVersion;
 
-        return Json(ToNetworkLogResponseObject(cached.Value, sessionIds.Count, cacheState));
+        return Json(ToNetworkLogResponseObject(cached.Value, total, cacheState));
     }
     catch (Exception ex)
     {
@@ -7078,7 +7078,7 @@ private async Task<NetworkLogFullResponse> BuildNetworkLogPageCacheAsync(
 
 private static object ToNetworkLogResponseObject(
     NetworkLogFullResponse cacheModel,
-    int sessionCount,
+    int snapshotCount,
     string cacheState)
 {
     var lastRow = cacheModel.data.LastOrDefault(row => row.timestamp.HasValue);
@@ -7089,7 +7089,8 @@ private static object ToNetworkLogResponseObject(
         app_summary = cacheModel.app_summary,
         io_summary = cacheModel.io_summary,
         tpt_volume = cacheModel.tpt_volume,
-        total_count = cacheModel.TotalCount,
+        total_count = snapshotCount,
+        snapshot_count = snapshotCount,
         session_count = cacheModel.Sessions.Count,
         sessions = cacheModel.Sessions,
         cachedAt = cacheModel.CachedAt,
