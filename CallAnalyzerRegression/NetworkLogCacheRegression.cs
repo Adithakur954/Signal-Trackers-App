@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System.Reflection;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
@@ -129,6 +129,19 @@ internal static class NetworkLogCacheRegression
         }
         CheckJsonFallbackCalculations();
         CheckWifiFields();
+        using (var snapshot = new NetworkLogSnapshot(3, "original"))
+        {
+            var savedRows = new List<MapViewController.NetworkLogCacheRow> { new() { id = 2, band = "n78" } };
+            await snapshot.AppendAsync(savedRows, CancellationToken.None);
+            savedRows[0].band = "changed";
+            savedRows.Clear();
+            await snapshot.AppendAsync(new() { new() { id = 3 } }, CancellationToken.None);
+            var last = await snapshot.ReadAsync(3, CancellationToken.None);
+            var previous = await snapshot.ReadAsync(2, CancellationToken.None);
+            Check(previous.Single().band == "n78" && last.Single().id == 3 &&
+                (await snapshot.ReadAsync(4, CancellationToken.None)).Count == 0,
+                "Frozen pages must retain original rows after edits, deletions and out-of-order reads.");
+        }
         Check5GProviderBackfill();
         Console.WriteLine("Network log cache: single build/write, version isolation, force refresh, expiry, invalidation, Redis fallback and JSON/calculation compatibility passed.");
     }
@@ -207,11 +220,11 @@ internal static class NetworkLogCacheRegression
     private static string ResponseJson(MapViewController.NetworkLogFullResponse model)
     {
         var method = typeof(MapViewController).GetMethod("ToNetworkLogResponseObject", BindingFlags.Static | BindingFlags.NonPublic)!;
-        var response = JsonSerializer.SerializeToElement(method.Invoke(null, new object[] { model, 1, "HIT" }));
-        var expected = new[] { "data", "app_summary", "io_summary", "tpt_volume", "total_count", "session_count",
+        var response = JsonSerializer.SerializeToElement(method.Invoke(null, new object[] { model, 3, "HIT" }));
+        var expected = new[] { "data", "app_summary", "io_summary", "tpt_volume", "total_count", "snapshot_count", "session_count",
             "sessions", "cachedAt", "cache_state", "data_version", "next_cursor_timestamp", "next_cursor_id" };
         Check(response.EnumerateObject().Select(property => property.Name).SequenceEqual(expected), "Response JSON contract changed");
-        Check(response.GetProperty("total_count").GetInt32() == 3 && response.GetProperty("next_cursor_id").GetInt32() == 42,
+        Check(response.GetProperty("total_count").GetInt32() == 3 && response.GetProperty("snapshot_count").GetInt32() == 3 && response.GetProperty("next_cursor_id").GetInt32() == 42,
             "Counts or cursor changed");
         return response.GetRawText();
     }
